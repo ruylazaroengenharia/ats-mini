@@ -12,8 +12,10 @@
 #include <ctype.h>
 #include <string.h>
 
-#define EIBI_PATH "/schedules.bin"
-#define TEMP_PATH "/schedules.tmp"
+// Version 2 adds language and target area to each entry
+#define EIBI_PATH "/schedules2.bin"
+#define TEMP_PATH "/schedules2.tmp"
+#define OLD_EIBI_PATH "/schedules.bin"
 #ifndef EIBI_URL
 #define EIBI_URL  "http://eibispace.de/dx/eibi.txt"
 #endif
@@ -90,6 +92,20 @@ static bool entryIsNow(const StationSchedule *entry, int now)
 
   // Nope
   return(false);
+}
+
+bool eibiForEachNow(uint8_t hour, uint8_t minute, bool (*visit)(const StationSchedule *entry, void *context), void *context)
+{
+  fs::File file = LittleFS.open(EIBI_PATH, "rb");
+  if(!file || !visit) return(false);
+
+  StationSchedule entry;
+  int now = hour * 60 + minute;
+  while(file.read((uint8_t*)&entry, sizeof(entry)) == sizeof(entry))
+    if(entryIsNow(&entry, now) && !visit(&entry, context)) break;
+
+  file.close();
+  return(true);
 }
 
 const StationSchedule *eibiNext(uint16_t freq, uint8_t hour, uint8_t minute, size_t *offset)
@@ -337,6 +353,35 @@ char replace_accented_char(char c)
   }
 }
 
+// Column positions of the language, target and remarks fields, updated from the header line
+static int eibiLangCol = 58;
+static int eibiTargetCol = 64;
+static int eibiRemarksCol = 73;
+
+static void eibiParseHeader(const char *line)
+{
+  const char *lang = strstr(line, "Lang");
+  const char *target = strstr(line, "Target");
+  const char *remarks = strstr(line, "Remarks");
+  if(!lang || !target || !remarks || !(lang < target && target < remarks)) return;
+  eibiLangCol = lang - line;
+  eibiTargetCol = target - line;
+  eibiRemarksCol = remarks - line;
+}
+
+// Copy the first word found in line[from, to) into out
+static void eibiColumn(const char *line, int from, int to, char *out, size_t size)
+{
+  out[0] = '\0';
+  int len = strlen(line);
+  if(from >= len) return;
+  if(to > len) to = len;
+  while(from < to && line[from] == ' ') from++;
+  size_t n = 0;
+  while(from < to && line[from] != ' ' && n < size - 1) out[n++] = line[from++];
+  out[n] = '\0';
+}
+
 static bool eibiParseLine(const char *line, StationSchedule &entry)
 {
   char nameStr[sizeof(entry.name) + 1];
@@ -381,6 +426,10 @@ static bool eibiParseLine(const char *line, StationSchedule &entry)
   // Copy name
   strncpy(entry.name, p, sizeof(entry.name) - 1);
   entry.name[sizeof(entry.name)-1] = '\0';
+
+  // Language and target area
+  eibiColumn(line, eibiLangCol, eibiTargetCol, entry.lang, sizeof(entry.lang));
+  eibiColumn(line, eibiTargetCol, eibiRemarksCol, entry.target, sizeof(entry.target));
 
   // Done
   return(true);
@@ -461,6 +510,9 @@ bool eibiLoadSchedule()
         for(p = charBuf ; *p && *p<=' ' ; ++p);
         for(t = charBuf + charCnt - 1 ; t>=p && *t<=' ' ; *t--='\0');
 
+        // Header line tells where the language and target columns are
+        if(t-p+1>0 && !strncmp(p, "kHz", 3)) eibiParseHeader(p);
+
         // If valid non-empty schedule line...
         if(t-p+1>0 && isdigit(*p))
         {
@@ -500,6 +552,7 @@ bool eibiLoadSchedule()
   // Move new schedule to its permanent place
   LittleFS.remove(EIBI_PATH);
   LittleFS.rename(TEMP_PATH, EIBI_PATH);
+  LittleFS.remove(OLD_EIBI_PATH);
 
   // Success
   identifyFrequency(currentFrequency);

@@ -19,6 +19,9 @@
 #include "PageWiFi.h"
 #include "PageUpdate.h"
 #include "PagePatches.h"
+#include "PageOnline.h"
+#include "Online.h"
+#include <Preferences.h>
 
 #include <new>
 #include <mutex>
@@ -58,6 +61,8 @@ static String webPage(const char *body, const char *title, std::initializer_list
 static const String webRadioPage();
 static const String webMemoryPage();
 static const String webConfigPage();
+static const String webOnlinePage();
+static void webSetOnline(AsyncWebServerRequest *request);
 static const String webWiFiPage();
 
 // Apply Config settings on the main task, alongside receiver controls.
@@ -277,6 +282,12 @@ void webInit()
     request->send(200, "text/html", webWiFiPage());
   });
   server.on("/wifi", HTTP_POST, webSetWiFi);
+
+  server.on("/online", HTTP_GET, [] (AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    request->send(200, "text/html", webOnlinePage());
+  });
+  server.on("/online", HTTP_POST, webSetOnline);
 
   server.on("/screenshot.bmp", HTTP_GET, [] (AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
@@ -1192,4 +1203,117 @@ static void webPatchesPage(AsyncWebServerRequest *request)
   response->addHeader("Cache-Control", "no-store");
   if(busy) response->addHeader("Refresh", "2; url=/patches");
   request->send(response);
+}
+
+//
+// Online services page (DX Cluster, APRS-IS, Weather)
+//
+
+static String webOnlineCoord(float value)
+{
+  return isnan(value) ? String("") : String(value, 4);
+}
+
+static const String webOnlinePage()
+{
+  Preferences p;
+  p.begin(ONLINE_PREFS_NS, true, STORAGE_PARTITION);
+  String callsign = p.getString("callsign", "");
+  float lat = p.getFloat("lat", NAN);
+  float lon = p.getFloat("lon", NAN);
+  String dxHost = p.getString("dxhost", ONLINE_DX_HOST);
+  uint16_t dxPort = p.getUShort("dxport", ONLINE_DX_PORT);
+  bool dxBg = p.getBool("dxbg", false);
+  String aprsHost = p.getString("aprshost", ONLINE_APRS_HOST);
+  uint16_t aprsPort = p.getUShort("aprsport", ONLINE_APRS_PORT);
+  uint16_t aprsRange = p.getUShort("aprsrange", ONLINE_APRS_RANGE);
+  bool aprsBg = p.getBool("aprsbg", false);
+  p.end();
+
+  return webPage(pageOnline, pageOnlineTitle, {
+    {"title", pageOnlineTitle},
+    {"callsign", callsign}, {"lat", webOnlineCoord(lat)}, {"lon", webOnlineCoord(lon)},
+    {"dxhost", dxHost}, {"dxhost_default", ONLINE_DX_HOST}, {"dxport", String(dxPort)},
+    {"dxbg", dxBg ? "CHECKED" : ""},
+    {"aprshost", aprsHost}, {"aprshost_default", ONLINE_APRS_HOST}, {"aprsport", String(aprsPort)},
+    {"aprsrange", String(aprsRange)}, {"aprsbg", aprsBg ? "CHECKED" : ""}
+  }, {
+    {"navigation", [](String &out) { webNavigation(out, "/online"); }}
+  });
+}
+
+static bool webOnlineFloat(AsyncWebServerRequest *request, const char *name, float minValue, float maxValue, float &value)
+{
+  value = NAN;
+  if(!request->hasParam(name, true)) return true;
+  String text = request->getParam(name, true)->value();
+  text.trim();
+  text.replace(',', '.');
+  if(!text.length()) return true;
+  char *end;
+  errno = 0;
+  double v = strtod(text.c_str(), &end);
+  if(errno == ERANGE || end != text.c_str() + text.length() || v < minValue || v > maxValue) return false;
+  value = (float)v;
+  return true;
+}
+
+static bool webOnlineHost(const String &host)
+{
+  if(host.length() > 63) return false;
+  for(size_t i = 0 ; i < host.length() ; i++)
+    if(!isalnum((unsigned char)host[i]) && host[i] != '.' && host[i] != '-') return false;
+  return true;
+}
+
+static void webSetOnline(AsyncWebServerRequest *request)
+{
+  if(!webIsAuthenticated(request)) return request->requestAuthentication();
+
+  String callsign = request->hasParam("callsign", true) ? request->getParam("callsign", true)->value() : "";
+  callsign.trim();
+  callsign.toUpperCase();
+  if(callsign.length() && (callsign.length() < 3 || callsign.length() > 12))
+    return request->send(400, "text/plain", "The callsign must have 3 to 12 characters.");
+  for(size_t i = 0 ; i < callsign.length() ; i++)
+    if(!isalnum((unsigned char)callsign[i]) && callsign[i] != '/' && callsign[i] != '-')
+      return request->send(400, "text/plain", "Use only letters, digits, '/' and '-' in the callsign.");
+
+  float lat, lon;
+  if(!webOnlineFloat(request, "lat", -90, 90, lat) || !webOnlineFloat(request, "lon", -180, 180, lon))
+    return request->send(400, "text/plain", "Enter latitude (-90..90) and longitude (-180..180) in decimal degrees.");
+  if(isnan(lat) != isnan(lon))
+    return request->send(400, "text/plain", "Enter both latitude and longitude, or leave both empty.");
+
+  String dxHost = request->hasParam("dxhost", true) ? request->getParam("dxhost", true)->value() : "";
+  String aprsHost = request->hasParam("aprshost", true) ? request->getParam("aprshost", true)->value() : "";
+  dxHost.trim();
+  aprsHost.trim();
+  if(!dxHost.length()) dxHost = ONLINE_DX_HOST;
+  if(!aprsHost.length()) aprsHost = ONLINE_APRS_HOST;
+  if(!webOnlineHost(dxHost) || !webOnlineHost(aprsHost))
+    return request->send(400, "text/plain", "Invalid server name.");
+
+  int dxPort, aprsPort, aprsRange;
+  if(!webConfigNumber(request, "dxport", dxPort, 1, 65535) ||
+     !webConfigNumber(request, "aprsport", aprsPort, 1, 65535) ||
+     !webConfigNumber(request, "aprsrange", aprsRange, 1, 1000))
+    return request->send(400, "text/plain", "Invalid port or range.");
+
+  Preferences p;
+  p.begin(ONLINE_PREFS_NS, false, STORAGE_PARTITION);
+  p.putString("callsign", callsign);
+  if(isnan(lat)) { p.remove("lat"); p.remove("lon"); }
+  else { p.putFloat("lat", lat); p.putFloat("lon", lon); }
+  p.putString("dxhost", dxHost);
+  p.putUShort("dxport", dxPort);
+  p.putBool("dxbg", request->hasParam("dxbg", true));
+  p.putString("aprshost", aprsHost);
+  p.putUShort("aprsport", aprsPort);
+  p.putUShort("aprsrange", aprsRange);
+  p.putBool("aprsbg", request->hasParam("aprsbg", true));
+  p.end();
+
+  onlineRequestReload();
+  request->redirect("/online");
 }

@@ -42,6 +42,7 @@ static void webNavigation(String &out, const char *activePage)
     {"Memory", "/memory"},
     {"Config", "/config"},
     {"Wi-Fi", "/wifi"},
+    {"Online", "/online"},
     {"Update", "/update"},
     {"Patches", "/patches"},
   };

@@ -7,6 +7,7 @@
 #include "Ota.h"
 #include "BleMode.h"
 #include "Menu.h"
+#include "Online.h"
 #include "Memories.h"
 #include "Patches.h"
 #include "Storage.h"
@@ -120,7 +121,12 @@ static int findBand(uint32_t freq, uint8_t mode, int preferredBand, int8_t prefe
 #define MENU_AGC_ATT     10
 #define MENU_AVC         11
 #define MENU_SOFTMUTE    12
-#define MENU_SETTINGS    13
+#define MENU_ONAIR       13
+#define MENU_PROPAG      14
+#define MENU_DXCLUSTER   15
+#define MENU_APRS        16
+#define MENU_WEATHER     17
+#define MENU_SETTINGS    18
 
 int8_t menuIdx = MENU_VOLUME;
 
@@ -139,6 +145,11 @@ static const char *menu[] =
   "AGC/ATTN",
   "AVC",
   "SoftMute",
+  "On Air",
+  "HF Prop",
+  "DX Cluster",
+  "APRS",
+  "Weather",
   "Settings",
 };
 
@@ -1394,6 +1405,11 @@ static void clickMenu(int cmd, bool shortPress)
     case MENU_AGC_ATT:  currentCmd = CMD_AGC;       break;
     case MENU_BAND:     currentCmd = CMD_BAND;      break;
     case MENU_SETTINGS: currentCmd = CMD_SETTINGS;  break;
+    case MENU_ONAIR:    onlineOpen(CMD_ONAIR);      break;
+    case MENU_PROPAG:   onlineOpen(CMD_PROPAG);     break;
+    case MENU_DXCLUSTER: onlineOpen(CMD_DXCLUSTER); break;
+    case MENU_APRS:     onlineOpen(CMD_APRS);       break;
+    case MENU_WEATHER:  onlineOpen(CMD_WEATHER);    break;
     case MENU_SQUELCH:  currentCmd = CMD_SQUELCH;   break;
     case MENU_VOLUME:   clickVolumeMenu(shortPress);break;
     case MENU_VFO:      clickVfo(shortPress);       break;
@@ -1528,6 +1544,11 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_SQUELCH:    doSquelch(enca);break;
     case CMD_UPDATEFW:   updateFwIdx = wrap_range(updateFwIdx, scrollDirection * enc, 0, LAST_ITEM(updateFwActions));break;
     case CMD_ABOUT:      doAbout(enc);break;
+    case CMD_DXCLUSTER:
+    case CMD_APRS:
+    case CMD_WEATHER:
+    case CMD_ONAIR:
+    case CMD_PROPAG:     onlineRotate(cmd, scrollDirection * enc);break;
     default:             return(false);
   }
 
@@ -1561,6 +1582,11 @@ bool clickHandler(uint16_t cmd, bool shortPress)
     case CMD_SCAN:     clickScan(shortPress);break;
     case CMD_FREQ:     return(clickFreq(shortPress));
     case CMD_DATETIME: clickDateTime(shortPress);break;
+    case CMD_DXCLUSTER:
+    case CMD_APRS:
+    case CMD_WEATHER:
+    case CMD_ONAIR:
+    case CMD_PROPAG:   return(onlineClick(cmd, shortPress));
     default:           return(false);
   }
 

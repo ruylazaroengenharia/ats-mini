@@ -1,0 +1,1818 @@
+#include "Common.h"
+#include "Themes.h"
+#include "Utils.h"
+#include "Menu.h"
+#include "Draw.h"
+#include "Storage.h"
+#include "Online.h"
+#include "EIBI.h"
+
+#include <atomic>
+#include <math.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <NetworkClientSecure.h>
+#include <Preferences.h>
+
+// CA bundle shipped with the ESP32 core (also used by the OTA updater)
+extern const uint8_t caBundleStart[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t caBundleEnd[] asm("_binary_x509_crt_bundle_end");
+
+#define DX_MAX_SPOTS      60
+#define APRS_MAX_STATIONS 60
+#define LIST_ROWS          8
+#define ROW_H             16
+#define LIST_Y            19
+#define IDLE_DISCONNECT   (120UL * 1000UL)  // Keep connected after leaving the screen
+#define RETRY_DELAY       (30UL * 1000UL)
+#define CONNECT_TIMEOUT   4000
+#define WX_MAX_AGE        (10UL * 60UL * 1000UL)
+#define WX_RETRY          (60UL * 1000UL)
+
+//
+// Settings
+//
+
+struct OnlineConfig
+{
+  String callsign;
+  float  lat = NAN;
+  float  lon = NAN;
+  String dxHost;
+  uint16_t dxPort = ONLINE_DX_PORT;
+  bool   dxBackground = false;
+  String aprsHost;
+  uint16_t aprsPort = ONLINE_APRS_PORT;
+  uint16_t aprsRange = ONLINE_APRS_RANGE;
+  bool   aprsBackground = false;
+};
+
+static OnlineConfig cfg;
+static std::atomic<bool> reloadPending{false};
+
+static bool haveLocation() { return !isnan(cfg.lat) && !isnan(cfg.lon); }
+
+static void onlineLoadConfig()
+{
+  Preferences p;
+  p.begin(ONLINE_PREFS_NS, true, STORAGE_PARTITION);
+  cfg.callsign       = p.getString("callsign", "");
+  cfg.lat            = p.getFloat("lat", NAN);
+  cfg.lon            = p.getFloat("lon", NAN);
+  cfg.dxHost         = p.getString("dxhost", ONLINE_DX_HOST);
+  cfg.dxPort         = p.getUShort("dxport", ONLINE_DX_PORT);
+  cfg.dxBackground   = p.getBool("dxbg", false);
+  cfg.aprsHost       = p.getString("aprshost", ONLINE_APRS_HOST);
+  cfg.aprsPort       = p.getUShort("aprsport", ONLINE_APRS_PORT);
+  cfg.aprsRange      = p.getUShort("aprsrange", ONLINE_APRS_RANGE);
+  cfg.aprsBackground = p.getBool("aprsbg", false);
+  p.end();
+  cfg.callsign.toUpperCase();
+}
+
+void onlineRequestReload() { reloadPending = true; }
+
+static bool wifiOnline() { return WiFi.status() == WL_CONNECTED; }
+
+static const char *nowAgo(uint32_t since, char *buf, size_t size)
+{
+  uint32_t s = (millis() - since) / 1000;
+  if(s < 60) snprintf(buf, size, "%lus", (unsigned long)s);
+  else if(s < 3600) snprintf(buf, size, "%lum", (unsigned long)(s / 60));
+  else snprintf(buf, size, "%luh", (unsigned long)(s / 3600));
+  return buf;
+}
+
+// Shorten text so it fits into the given width
+static const char *fitText(const char *text, int maxWidth, char *buf, size_t size)
+{
+  strncpy(buf, text, size - 1);
+  buf[size - 1] = '\0';
+  size_t len = strlen(buf);
+  while(len > 0 && spr.textWidth(buf, FONT_SMALL) > maxWidth) buf[--len] = '\0';
+  return buf;
+}
+
+//
+// Line based TCP client (telnet style) shared by DX Cluster and APRS-IS
+//
+
+enum LinkState : uint8_t { LINK_OFF, LINK_CONNECTING, LINK_LOGIN, LINK_ONLINE, LINK_FAILED };
+
+struct LineLink
+{
+  NetworkClient client;
+  LinkState state = LINK_OFF;
+  char line[256];
+  size_t len = 0;
+  uint32_t lastUse = 0;      // Last time the view was open or background enabled
+  uint32_t retryAt = 0;
+  uint32_t loginAt = 0;
+  bool loginSent = false;
+  bool historySent = false;
+  const char *error = "";
+};
+
+static void linkClose(LineLink &link, LinkState state = LINK_OFF)
+{
+  if(link.client.connected()) link.client.stop();
+  link.state = state;
+  link.len = 0;
+  link.loginSent = false;
+  link.historySent = false;
+}
+
+static bool linkConnect(LineLink &link, const String &host, uint16_t port)
+{
+  link.len = 0;
+  link.loginSent = false;
+  link.historySent = false;
+  if(!host.length() || !link.client.connect(host.c_str(), port, CONNECT_TIMEOUT))
+  {
+    link.error = "Falha ao conectar";
+    link.state = LINK_FAILED;
+    link.retryAt = millis() + RETRY_DELAY;
+    return false;
+  }
+  link.client.setNoDelay(true);
+  link.state = LINK_LOGIN;
+  link.loginAt = millis();
+  link.error = "";
+  return true;
+}
+
+// Read available bytes; calls handler(line) for each complete line.
+// Returns true when at least one line was processed.
+template<typename F>
+static bool linkRead(LineLink &link, F handler)
+{
+  bool any = false;
+  int budget = 2048; // Limit work per loop iteration
+
+  while(budget-- > 0 && link.client.available())
+  {
+    int c = link.client.read();
+    if(c < 0) break;
+
+    // Skip telnet IAC negotiation (IAC cmd [opt])
+    if(c == 0xFF)
+    {
+      int cmd = link.client.read();
+      if(cmd >= 251 && cmd <= 254) link.client.read();
+      continue;
+    }
+
+    if(c == '\r') continue;
+    if(c == '\n')
+    {
+      link.line[link.len] = '\0';
+      handler(link.line);
+      link.len = 0;
+      any = true;
+      continue;
+    }
+    if(c == 7 || (c < ' ' && c != '\t')) continue; // Bells and control characters
+    if(link.len < sizeof(link.line) - 1) link.line[link.len++] = (char)c;
+  }
+
+  if(!link.client.connected() && link.state != LINK_OFF)
+  {
+    linkClose(link, LINK_FAILED);
+    link.error = "Conexao encerrada";
+    link.retryAt = millis() + RETRY_DELAY;
+    any = true;
+  }
+  return any;
+}
+
+static const char *linkStatus(const LineLink &link)
+{
+  if(!wifiOnline()) return "Sem Wi-Fi";
+  switch(link.state)
+  {
+    case LINK_OFF:        return "Desligado";
+    case LINK_CONNECTING: return "Conectando...";
+    case LINK_LOGIN:      return "Login...";
+    case LINK_ONLINE:     return "Online";
+    case LINK_FAILED:     return link.error && *link.error ? link.error : "Erro";
+  }
+  return "";
+}
+
+// Decide whether the link must stay up; connect or disconnect as needed
+static bool linkSupervise(LineLink &link, bool viewOpen, bool background, const String &host, uint16_t port)
+{
+  uint32_t now = millis();
+  if(viewOpen || background) link.lastUse = now;
+  bool wanted = wifiOnline() && cfg.callsign.length() && (now - link.lastUse) < IDLE_DISCONNECT;
+
+  if(!wanted)
+  {
+    if(link.state != LINK_OFF)
+    {
+      linkClose(link);
+      return true;
+    }
+    return false;
+  }
+
+  if(link.state == LINK_OFF || (link.state == LINK_FAILED && (int32_t)(now - link.retryAt) >= 0))
+  {
+    if(link.state != LINK_CONNECTING)
+    {
+      // Show "Connecting..." first, connect on the next pass
+      link.state = LINK_CONNECTING;
+      return true;
+    }
+  }
+  if(link.state == LINK_CONNECTING)
+  {
+    linkConnect(link, host, port);
+    return true;
+  }
+  return false;
+}
+
+//
+// DX Cluster
+//
+
+struct DxSpot
+{
+  uint32_t freq;      // kHz * 10
+  char dx[13];
+  char spotter[13];
+  char info[32];
+  char time[6];       // HHMMZ
+  uint32_t rx;        // millis() when received
+};
+
+static LineLink dxLink;
+static DxSpot *dxSpots = nullptr;   // Newest first
+static int dxCount = 0;
+static int dxSel = 0;
+static int dxTop = 0;
+
+static void trim(char *s)
+{
+  char *p = s;
+  while(*p == ' ' || *p == '\t') p++;
+  if(p != s) memmove(s, p, strlen(p) + 1);
+  for(int i = strlen(s) - 1 ; i >= 0 && (s[i] == ' ' || s[i] == '\t') ; i--) s[i] = '\0';
+}
+
+static void dxAddSpot(const DxSpot &spot, bool history)
+{
+  // Receiver range: 150 kHz .. 30 MHz
+  if(spot.freq < 1500 || spot.freq > 300000 || !spot.dx[0]) return;
+
+  // Replace an existing spot of the same station on (almost) the same frequency
+  for(int i = 0 ; i < dxCount ; i++)
+  {
+    if(!strcmp(dxSpots[i].dx, spot.dx) && abs((int)dxSpots[i].freq - (int)spot.freq) <= 20)
+    {
+      if(history) return;
+      memmove(&dxSpots[1], &dxSpots[0], i * sizeof(DxSpot));
+      dxSpots[0] = spot;
+      return;
+    }
+  }
+
+  if(history)
+  {
+    // History arrives newest first: append to the end
+    if(dxCount < DX_MAX_SPOTS) dxSpots[dxCount++] = spot;
+    return;
+  }
+
+  int keep = dxCount < DX_MAX_SPOTS ? dxCount : DX_MAX_SPOTS - 1;
+  memmove(&dxSpots[1], &dxSpots[0], keep * sizeof(DxSpot));
+  dxSpots[0] = spot;
+  dxCount = keep + 1;
+  // Keep the cursor on the same spot while the list moves
+  if(dxSel > 0 && dxSel < dxCount - 1) dxSel++;
+}
+
+// "DX de PY2ABC:     14025.0  JA1XYZ       CW 599 tnx                1923Z"
+static bool dxParseLive(const char *line, DxSpot &spot)
+{
+  if(strncmp(line, "DX de ", 6)) return false;
+  const char *colon = strchr(line + 6, ':');
+  if(!colon) return false;
+
+  memset(&spot, 0, sizeof(spot));
+  size_t n = colon - (line + 6);
+  if(n > sizeof(spot.spotter) - 1) n = sizeof(spot.spotter) - 1;
+  memcpy(spot.spotter, line + 6, n);
+  trim(spot.spotter);
+
+  float khz;
+  int used = 0;
+  if(sscanf(colon + 1, " %f %12s %n", &khz, spot.dx, &used) < 2) return false;
+  spot.freq = (uint32_t)lroundf(khz * 10);
+
+  char rest[96];
+  strncpy(rest, colon + 1 + used, sizeof(rest) - 1);
+  rest[sizeof(rest) - 1] = '\0';
+  trim(rest);
+
+  // Time is the last token "HHMMZ" (optionally followed by a locator)
+  char *z = nullptr;
+  for(char *p = rest ; *p ; p++)
+    if(p - rest >= 4 && *p == 'Z' && isdigit(p[-1]) && isdigit(p[-2]) && isdigit(p[-3]) && isdigit(p[-4]) &&
+       (p - rest == 4 || p[-5] == ' ') && (p[1] == '\0' || p[1] == ' '))
+      z = p;
+  if(z)
+  {
+    memcpy(spot.time, z - 4, 5);
+    z[-4] = '\0';
+  }
+  trim(rest);
+  strncpy(spot.info, rest, sizeof(spot.info) - 1);
+  spot.rx = millis();
+  return true;
+}
+
+// "  14025.0  JA1XYZ      18-Dec-2026 1923Z  CW 599                <PY2ABC>"
+static bool dxParseHistory(const char *line, DxSpot &spot)
+{
+  const char *p = line;
+  while(*p == ' ') p++;
+  if(!isdigit(*p)) return false;
+
+  memset(&spot, 0, sizeof(spot));
+  float khz;
+  char date[16], tm[8];
+  int used = 0;
+  if(sscanf(p, "%f %12s %15s %7s %n", &khz, spot.dx, date, tm, &used) < 4) return false;
+  if(strlen(tm) != 5 || tm[4] != 'Z' || !strchr(date, '-')) return false;
+  spot.freq = (uint32_t)lroundf(khz * 10);
+  memcpy(spot.time, tm, 5);
+
+  char rest[96];
+  strncpy(rest, p + used, sizeof(rest) - 1);
+  rest[sizeof(rest) - 1] = '\0';
+  char *lt = strrchr(rest, '<');
+  char *gt = lt ? strchr(lt, '>') : nullptr;
+  if(lt && gt)
+  {
+    *gt = '\0';
+    strncpy(spot.spotter, lt + 1, sizeof(spot.spotter) - 1);
+    *lt = '\0';
+  }
+  trim(rest);
+  strncpy(spot.info, rest, sizeof(spot.info) - 1);
+  spot.rx = millis();
+  return true;
+}
+
+static bool dxPromptPending(const LineLink &link)
+{
+  // Login prompts arrive without a newline
+  if(!link.len) return false;
+  char tmp[64];
+  size_t n = link.len < sizeof(tmp) - 1 ? link.len : sizeof(tmp) - 1;
+  memcpy(tmp, link.line + link.len - n, n);
+  tmp[n] = '\0';
+  for(char *c = tmp ; *c ; c++) *c = tolower(*c);
+  return strstr(tmp, "login") || strstr(tmp, "call") || strstr(tmp, "name");
+}
+
+static bool dxTick(bool viewOpen)
+{
+  bool redraw = linkSupervise(dxLink, viewOpen, cfg.dxBackground, cfg.dxHost, cfg.dxPort);
+  if(dxLink.state != LINK_LOGIN && dxLink.state != LINK_ONLINE) return redraw;
+
+  redraw |= linkRead(dxLink, [](const char *line) {
+    DxSpot spot;
+    if(dxParseLive(line, spot)) dxAddSpot(spot, false);
+    else if(dxLink.historySent && dxParseHistory(line, spot)) dxAddSpot(spot, true);
+  });
+  if(dxLink.state == LINK_OFF || dxLink.state == LINK_FAILED) return true;
+
+  uint32_t now = millis();
+  if(!dxLink.loginSent && (dxPromptPending(dxLink) || now - dxLink.loginAt > 5000))
+  {
+    dxLink.client.print(cfg.callsign + "\r\n");
+    dxLink.loginSent = true;
+    dxLink.loginAt = now;
+    dxLink.len = 0;
+    redraw = true;
+  }
+  else if(dxLink.loginSent && !dxLink.historySent && now - dxLink.loginAt > 3000)
+  {
+    // Ask for recent spots once logged in
+    dxLink.client.print("sh/dx 30\r\n");
+    dxLink.historySent = true;
+    dxLink.state = LINK_ONLINE;
+    redraw = true;
+  }
+  return redraw;
+}
+
+// Case-insensitive whole word search
+static bool hasWord(const char *text, const char *word)
+{
+  size_t n = strlen(word);
+  for(const char *p = text ; *p ; p++)
+  {
+    if(strncasecmp(p, word, n)) continue;
+    bool startOk = p == text || !isalnum((unsigned char)p[-1]);
+    bool endOk = !isalnum((unsigned char)p[n]);
+    if(startOk && endOk) return true;
+  }
+  return false;
+}
+
+static bool inBroadcastBand(uint32_t khz)
+{
+  static const uint16_t bc[][2] = {
+    {150, 285}, {520, 1710}, {2300, 2495}, {3200, 3400}, {3900, 4000}, {4750, 5060},
+    {5900, 6200}, {7200, 7450}, {9400, 9900}, {11600, 12100}, {13570, 13870},
+    {15100, 15800}, {17480, 17900}, {18900, 19020}, {21450, 21850}, {25670, 26100}
+  };
+  for(auto &r : bc) if(khz >= r[0] && khz <= r[1]) return true;
+  return false;
+}
+
+static uint8_t dxModeFor(const DxSpot &s)
+{
+  uint32_t khz = s.freq / 10;
+  if(hasWord(s.info, "AM")) return AM;
+  if(hasWord(s.info, "LSB")) return LSB;
+  if(hasWord(s.info, "USB") || hasWord(s.info, "FT8") || hasWord(s.info, "FT4") ||
+     hasWord(s.info, "RTTY") || hasWord(s.info, "PSK31") || hasWord(s.info, "SSTV") ||
+     hasWord(s.info, "JS8") || hasWord(s.info, "WSPR")) return USB;
+  if(inBroadcastBand(khz) && !hasWord(s.info, "CW") && !hasWord(s.info, "SSB")) return AM;
+  return khz < 10000 ? LSB : USB;
+}
+
+static void dxTune(const DxSpot &s)
+{
+  uint8_t mode = dxModeFor(s);
+  if(setVfoFrequency(vfoIdx, s.freq * 100, mode))
+  {
+    char msg[40];
+    snprintf(msg, sizeof(msg), "%s %s", s.dx, bandModeDesc[mode]);
+    statusShow("DX Cluster", msg);
+  }
+  else statusShow("DX Cluster", "Frequencia fora das bandas");
+}
+
+static void drawHeader(const char *title, const char *status)
+{
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TH.menu_hdr, TH.bg);
+  spr.drawString(title, 2, 1, FONT_SMALL);
+  spr.setTextDatum(TR_DATUM);
+  spr.setTextColor(TH.text_muted, TH.bg);
+  spr.drawString(status, 318, 1, FONT_SMALL);
+  spr.drawLine(0, 17, 319, 17, TH.menu_border);
+}
+
+static void drawFooter(const char *text)
+{
+  char buf[64];
+  spr.drawLine(0, 151, 319, 151, TH.menu_border);
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TH.text_muted, TH.bg);
+  spr.drawString(fitText(text, 316, buf, sizeof(buf)), 2, 153, FONT_SMALL);
+}
+
+static void listScroll(int &sel, int &top, int count, int16_t enc)
+{
+  if(count <= 0) { sel = top = 0; return; }
+  sel = constrain(sel + enc, 0, count - 1);
+  if(sel < top) top = sel;
+  if(sel >= top + LIST_ROWS) top = sel - LIST_ROWS + 1;
+  top = constrain(top, 0, max(0, count - LIST_ROWS));
+}
+
+static void drawRowBg(int row, bool selected)
+{
+  if(selected) spr.fillRect(0, LIST_Y + row * ROW_H, 320, ROW_H, TH.menu_hl_bg);
+}
+
+static void drawDx()
+{
+  char title[40], buf[40];
+  snprintf(title, sizeof(title), "DX Cluster  %d spots", dxCount);
+  drawHeader(title, linkStatus(dxLink));
+
+  if(!cfg.callsign.length())
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString("Configure o indicativo na pagina", 160, 70, FONT_SMALL);
+    spr.drawString("web \"Online\" do radio", 160, 88, FONT_SMALL);
+    return;
+  }
+
+  listScroll(dxSel, dxTop, dxCount, 0);
+  for(int row = 0 ; row < LIST_ROWS && dxTop + row < dxCount ; row++)
+  {
+    const DxSpot &s = dxSpots[dxTop + row];
+    bool sel = dxTop + row == dxSel;
+    int y = LIST_Y + row * ROW_H;
+    drawRowBg(row, sel);
+    uint16_t bg = sel ? TH.menu_hl_bg : TH.bg;
+
+    spr.setTextDatum(TR_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.freq_text, bg);
+    snprintf(buf, sizeof(buf), "%lu.%lu", (unsigned long)(s.freq / 10), (unsigned long)(s.freq % 10));
+    spr.drawString(buf, 62, y, FONT_SMALL);
+
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text, bg);
+    spr.drawString(fitText(s.dx, 84, buf, sizeof(buf)), 68, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    spr.drawString(fitText(s.info, 118, buf, sizeof(buf)), 156, y, FONT_SMALL);
+
+    spr.setTextDatum(TR_DATUM);
+    spr.drawString(s.time, 318, y, FONT_SMALL);
+  }
+
+  if(!dxCount)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString(wifiOnline() ? "Aguardando spots..." : "Conecte o Wi-Fi a uma rede", 160, 80, FONT_SMALL);
+  }
+
+  if(dxCount && dxSel < dxCount)
+  {
+    const DxSpot &s = dxSpots[dxSel];
+    char foot[80];
+    snprintf(foot, sizeof(foot), "de %s | clique: sintonizar %s | segurar: sair",
+             s.spotter[0] ? s.spotter : "?", bandModeDesc[dxModeFor(s)]);
+    drawFooter(foot);
+  }
+  else drawFooter("Clique: sair");
+}
+
+//
+// APRS-IS
+//
+
+struct AprsStation
+{
+  char call[10];
+  float lat, lon;
+  float dist;         // km
+  uint16_t bearing;   // degrees
+  char symbol[3];     // table + code
+  char comment[40];
+  uint32_t rx;
+  uint16_t packets;
+};
+
+static LineLink aprsLink;
+static AprsStation *aprsStations = nullptr; // Most recently heard first
+static int aprsCount = 0;
+static int aprsSel = 0;
+static int aprsTop = 0;
+static uint32_t aprsPackets = 0;
+
+static void geoDistance(float lat1, float lon1, float lat2, float lon2, float &km, uint16_t &bearing)
+{
+  const float rad = M_PI / 180.0f;
+  float p1 = lat1 * rad, p2 = lat2 * rad, dl = (lon2 - lon1) * rad;
+  float a = sinf((p2 - p1) / 2) * sinf((p2 - p1) / 2) + cosf(p1) * cosf(p2) * sinf(dl / 2) * sinf(dl / 2);
+  km = 6371.0f * 2 * atan2f(sqrtf(a), sqrtf(1 - a));
+  float y = sinf(dl) * cosf(p2);
+  float x = cosf(p1) * sinf(p2) - sinf(p1) * cosf(p2) * cosf(dl);
+  float b = atan2f(y, x) / rad;
+  bearing = (uint16_t)fmodf(b + 360.0f, 360.0f);
+}
+
+static const char *compass(uint16_t deg)
+{
+  static const char *dirs[] = {"N", "NE", "L", "SE", "S", "SO", "O", "NO"};
+  return dirs[((deg + 22) % 360) / 45];
+}
+
+// "DDMM.hhN/DDDMM.hhW>" -> lat, lon, symbol
+static bool aprsParseUncompressed(const char *p, float &lat, float &lon, char *sym)
+{
+  if(strlen(p) < 19) return false;
+  char la[9], lo[10];
+  memcpy(la, p, 8); la[8] = '\0';
+  memcpy(lo, p + 9, 9); lo[9] = '\0';
+  for(char *c = la ; *c ; c++) if(*c == ' ') *c = '0'; // Position ambiguity
+  for(char *c = lo ; *c ; c++) if(*c == ' ') *c = '0';
+  if(!isdigit(la[0]) || la[4] != '.' || !isdigit(lo[0]) || lo[5] != '.') return false;
+  char ns = la[7], ew = lo[8];
+  if((ns != 'N' && ns != 'S') || (ew != 'E' && ew != 'W')) return false;
+  lat = (la[0] - '0') * 10 + (la[1] - '0') + atof(la + 2) / 60.0f;
+  lon = (lo[0] - '0') * 100 + (lo[1] - '0') * 10 + (lo[2] - '0') + atof(lo + 3) / 60.0f;
+  if(ns == 'S') lat = -lat;
+  if(ew == 'W') lon = -lon;
+  sym[0] = p[8];
+  sym[1] = p[18];
+  sym[2] = '\0';
+  return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+}
+
+// Compressed: T YYYY XXXX C ...
+static bool aprsParseCompressed(const char *p, float &lat, float &lon, char *sym)
+{
+  if(strlen(p) < 10) return false;
+  for(int i = 1 ; i < 9 ; i++) if(p[i] < 33 || p[i] > 124) return false;
+  uint32_t y = 0, x = 0;
+  for(int i = 1 ; i <= 4 ; i++) y = y * 91 + (p[i] - 33);
+  for(int i = 5 ; i <= 8 ; i++) x = x * 91 + (p[i] - 33);
+  lat = 90.0f - y / 380926.0f;
+  lon = -180.0f + x / 190463.0f;
+  sym[0] = p[0];
+  sym[1] = p[9];
+  sym[2] = '\0';
+  return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+}
+
+static bool aprsParsePosition(const char *p, float &lat, float &lon, char *sym, const char **rest)
+{
+  if(isdigit(p[0]) && aprsParseUncompressed(p, lat, lon, sym)) { *rest = p + 19; return true; }
+  if(!isdigit(p[0]) && aprsParseCompressed(p, lat, lon, sym))
+  {
+    size_t len = strlen(p);
+    *rest = p + (len >= 13 ? 13 : len);
+    return true;
+  }
+  return false;
+}
+
+// Mic-E: latitude in the destination address, longitude in the payload
+static bool aprsParseMicE(const char *dest, const char *info, float &lat, float &lon, char *sym, const char **rest)
+{
+  if(strlen(dest) < 6 || strlen(info) < 9) return false;
+  int dig[6];
+  for(int i = 0 ; i < 6 ; i++)
+  {
+    char c = dest[i];
+    if(c >= '0' && c <= '9') dig[i] = c - '0';
+    else if(c >= 'A' && c <= 'J') dig[i] = c - 'A';
+    else if(c >= 'P' && c <= 'Y') dig[i] = c - 'P';
+    else if(c == 'K' || c == 'L' || c == 'Z') dig[i] = 0;
+    else return false;
+  }
+  lat = dig[0] * 10 + dig[1] + (dig[2] * 10 + dig[3] + (dig[4] * 10 + dig[5]) / 100.0f) / 60.0f;
+  bool north = dest[3] >= 'P' && dest[3] <= 'Z';
+  bool lonOffset = dest[4] >= 'P' && dest[4] <= 'Z';
+  bool west = dest[5] >= 'P' && dest[5] <= 'Z';
+  if(!north) lat = -lat;
+
+  int d = info[1] - 28;
+  if(lonOffset) d += 100;
+  if(d >= 180 && d <= 189) d -= 80;
+  else if(d >= 190 && d <= 199) d -= 190;
+  int m = info[2] - 28;
+  if(m >= 60) m -= 60;
+  int h = info[3] - 28;
+  lon = d + (m + h / 100.0f) / 60.0f;
+  if(west) lon = -lon;
+
+  sym[0] = info[8];
+  sym[1] = info[7];
+  sym[2] = '\0';
+  *rest = info + 9;
+  return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180;
+}
+
+static void aprsAdd(const char *call, float lat, float lon, const char *sym, const char *comment)
+{
+  int idx = -1;
+  for(int i = 0 ; i < aprsCount ; i++)
+    if(!strcmp(aprsStations[i].call, call)) { idx = i; break; }
+
+  AprsStation st;
+  if(idx >= 0) st = aprsStations[idx];
+  else
+  {
+    memset(&st, 0, sizeof(st));
+    strncpy(st.call, call, sizeof(st.call) - 1);
+    idx = aprsCount < APRS_MAX_STATIONS ? aprsCount++ : APRS_MAX_STATIONS - 1;
+  }
+
+  st.lat = lat;
+  st.lon = lon;
+  strncpy(st.symbol, sym, sizeof(st.symbol) - 1);
+  if(comment)
+  {
+    // Keep printable ASCII only
+    size_t j = 0;
+    for(const char *c = comment ; *c && j < sizeof(st.comment) - 1 ; c++)
+      if(*c >= ' ' && *c <= '~') st.comment[j++] = *c;
+    st.comment[j] = '\0';
+    trim(st.comment);
+  }
+  st.rx = millis();
+  st.packets++;
+  if(haveLocation()) geoDistance(cfg.lat, cfg.lon, lat, lon, st.dist, st.bearing);
+
+  // Move to the top (most recently heard)
+  memmove(&aprsStations[1], &aprsStations[0], idx * sizeof(AprsStation));
+  aprsStations[0] = st;
+}
+
+static void aprsParseLine(const char *line)
+{
+  if(line[0] == '#') return; // Server comments and keepalives
+
+  const char *gt = strchr(line, '>');
+  const char *colon = strchr(line, ':');
+  if(!gt || !colon || gt > colon) return;
+
+  char src[10], dest[10];
+  size_t n = gt - line;
+  if(n == 0 || n > 9) return;
+  memcpy(src, line, n); src[n] = '\0';
+
+  const char *dEnd = gt + 1;
+  while(*dEnd && *dEnd != ',' && *dEnd != ':') dEnd++;
+  n = dEnd - (gt + 1);
+  if(n > 9) n = 9;
+  memcpy(dest, gt + 1, n); dest[n] = '\0';
+
+  const char *info = colon + 1;
+  // Third-party traffic: parse the inner packet
+  if(info[0] == '}') { aprsParseLine(info + 1); return; }
+
+  aprsPackets++;
+  float lat, lon;
+  char sym[3];
+  const char *rest = "";
+  char name[10];
+  strcpy(name, src);
+
+  switch(info[0])
+  {
+    case '!': case '=':
+      if(!aprsParsePosition(info + 1, lat, lon, sym, &rest)) return;
+      break;
+    case '/': case '@':
+      if(strlen(info) < 9 || !aprsParsePosition(info + 8, lat, lon, sym, &rest)) return;
+      break;
+    case ';': // Object: ;NAME_____*DDHHMMz<pos>
+    {
+      if(strlen(info) < 18) return;
+      memcpy(name, info + 1, 9); name[9] = '\0';
+      trim(name);
+      if(info[10] != '*') return; // Killed object
+      if(!aprsParsePosition(info + 18, lat, lon, sym, &rest)) return;
+      break;
+    }
+    case ')': // Item: )NAME!<pos>
+    {
+      const char *e = strpbrk(info + 1, "!_");
+      if(!e || e - info - 1 < 3 || e - info - 1 > 9 || *e != '!') return;
+      memcpy(name, info + 1, e - info - 1); name[e - info - 1] = '\0';
+      if(!aprsParsePosition(e + 1, lat, lon, sym, &rest)) return;
+      break;
+    }
+    case '\'': case '`':
+      if(!aprsParseMicE(dest, info, lat, lon, sym, &rest)) return;
+      break;
+    default:
+      return;
+  }
+
+  if(lat == 0 && lon == 0) return;
+  aprsAdd(name, lat, lon, sym, rest);
+}
+
+static bool aprsTick(bool viewOpen)
+{
+  bool redraw = linkSupervise(aprsLink, viewOpen, cfg.aprsBackground, cfg.aprsHost, cfg.aprsPort);
+  if(aprsLink.state != LINK_LOGIN && aprsLink.state != LINK_ONLINE) return redraw;
+
+  if(!aprsLink.loginSent)
+  {
+    // Read-only login (pass -1) with a range filter around our location
+    char login[160];
+    if(haveLocation())
+      snprintf(login, sizeof(login), "user %s pass -1 vers ATS-Mini %s filter r/%.3f/%.3f/%u\r\n",
+               cfg.callsign.c_str(), getVersion(true), cfg.lat, cfg.lon, cfg.aprsRange);
+    else
+      snprintf(login, sizeof(login), "user %s pass -1 vers ATS-Mini %s\r\n",
+               cfg.callsign.c_str(), getVersion(true));
+    // Version strings may contain spaces; APRS-IS expects one token
+    for(char *c = strstr(login, "vers ATS-Mini ") + 14 ; *c && strncmp(c, " filter", 7) && *c != '\r' ; c++)
+      if(*c == ' ') *c = '_';
+    aprsLink.client.print(login);
+    aprsLink.loginSent = true;
+    aprsLink.state = LINK_ONLINE;
+    redraw = true;
+  }
+
+  redraw |= linkRead(aprsLink, aprsParseLine);
+  return redraw;
+}
+
+static void drawAprs()
+{
+  char title[48], buf[48], ago[8];
+  snprintf(title, sizeof(title), "APRS-IS  %d estacoes", aprsCount);
+  drawHeader(title, linkStatus(aprsLink));
+
+  if(!cfg.callsign.length() || !haveLocation())
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString("Configure indicativo e localizacao", 160, 70, FONT_SMALL);
+    spr.drawString("na pagina web \"Online\" do radio", 160, 88, FONT_SMALL);
+    return;
+  }
+
+  listScroll(aprsSel, aprsTop, aprsCount, 0);
+  for(int row = 0 ; row < LIST_ROWS && aprsTop + row < aprsCount ; row++)
+  {
+    const AprsStation &s = aprsStations[aprsTop + row];
+    bool sel = aprsTop + row == aprsSel;
+    int y = LIST_Y + row * ROW_H;
+    drawRowBg(row, sel);
+    uint16_t bg = sel ? TH.menu_hl_bg : TH.bg;
+
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text, bg);
+    spr.drawString(s.call, 2, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    spr.drawString(s.symbol, 92, y, FONT_SMALL);
+
+    spr.setTextDatum(TR_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.freq_text, bg);
+    snprintf(buf, sizeof(buf), s.dist < 10 ? "%.1f km" : "%.0f km", s.dist);
+    spr.drawString(buf, 190, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text, bg);
+    snprintf(buf, sizeof(buf), "%u %s", s.bearing, compass(s.bearing));
+    spr.drawString(buf, 262, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    spr.drawString(nowAgo(s.rx, ago, sizeof(ago)), 318, y, FONT_SMALL);
+  }
+
+  if(!aprsCount)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    snprintf(buf, sizeof(buf), wifiOnline() ? "Aguardando pacotes (raio %u km)..." : "Conecte o Wi-Fi a uma rede", cfg.aprsRange);
+    spr.drawString(buf, 160, 80, FONT_SMALL);
+  }
+
+  if(aprsCount && aprsSel < aprsCount)
+  {
+    const AprsStation &s = aprsStations[aprsSel];
+    char foot[96];
+    snprintf(foot, sizeof(foot), "%.4f %.4f %s", s.lat, s.lon, s.comment);
+    drawFooter(foot);
+  }
+  else drawFooter("Clique: sair");
+}
+
+//
+// Weather (Open-Meteo, no API key needed)
+//
+
+struct WeatherData
+{
+  bool valid = false;
+  uint32_t fetched = 0;
+  uint32_t lastTry = 0;
+  const char *error = "";
+  float temp, feels, humidity, pressure, wind, precip;
+  int windDir, code;
+  char time[6];
+  char day[3][6];
+  int dayCode[3];
+  float dayMax[3], dayMin[3], dayPop[3];
+};
+
+static WeatherData wx;
+
+static const char *wmoText(int code)
+{
+  switch(code)
+  {
+    case 0:  return "Ceu limpo";
+    case 1:  return "Poucas nuvens";
+    case 2:  return "Parc. nublado";
+    case 3:  return "Nublado";
+    case 45: case 48: return "Neblina";
+    case 51: case 53: case 55: return "Garoa";
+    case 56: case 57: return "Garoa gelada";
+    case 61: return "Chuva fraca";
+    case 63: return "Chuva";
+    case 65: return "Chuva forte";
+    case 66: case 67: return "Chuva gelada";
+    case 71: case 73: case 75: case 77: return "Neve";
+    case 80: return "Pancadas fracas";
+    case 81: return "Pancadas";
+    case 82: return "Pancadas fortes";
+    case 85: case 86: return "Neve";
+    case 95: return "Trovoadas";
+    case 96: case 99: return "Trovoada/granizo";
+    default: return "?";
+  }
+}
+
+// Find "key": inside the given JSON object section and return a pointer to its value
+static const char *jsonFind(const char *json, const char *section, const char *key)
+{
+  char pat[48];
+  snprintf(pat, sizeof(pat), "\"%s\":{", section);
+  const char *s = strstr(json, pat);
+  if(!s) return nullptr;
+  const char *end = strchr(s, '}');
+  snprintf(pat, sizeof(pat), "\"%s\":", key);
+  const char *k = strstr(s, pat);
+  if(!k || (end && k > end)) return nullptr;
+  return k + strlen(pat);
+}
+
+static float jsonNumber(const char *json, const char *section, const char *key, float def = NAN)
+{
+  const char *v = jsonFind(json, section, key);
+  return v ? atof(v) : def;
+}
+
+// Read element idx of a numeric array value
+static float jsonArrayNumber(const char *json, const char *section, const char *key, int idx, float def = NAN)
+{
+  const char *v = jsonFind(json, section, key);
+  if(!v || *v != '[') return def;
+  v++;
+  for(int i = 0 ; i < idx ; i++)
+  {
+    v = strchr(v, ',');
+    if(!v) return def;
+    v++;
+  }
+  if(!strncmp(v, "null", 4)) return def;
+  return atof(v);
+}
+
+static void jsonArrayString(const char *json, const char *section, const char *key, int idx, char *out, size_t size)
+{
+  out[0] = '\0';
+  const char *v = jsonFind(json, section, key);
+  if(!v || *v != '[') return;
+  v++;
+  for(int i = 0 ; i < idx ; i++)
+  {
+    v = strchr(v, ',');
+    if(!v) return;
+    v++;
+  }
+  if(*v != '"') return;
+  v++;
+  size_t n = 0;
+  while(v[n] && v[n] != '"' && n < size - 1) { out[n] = v[n]; n++; }
+  out[n] = '\0';
+}
+
+static bool weatherFetch()
+{
+  wx.lastTry = millis();
+  if(!haveLocation()) { wx.error = "Configure a localizacao"; return false; }
+  if(!wifiOnline()) { wx.error = "Sem Wi-Fi"; return false; }
+  if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) { wx.error = "Relogio nao sincronizado"; return false; }
+
+  statusShow("Tempo", "Atualizando...", 0);
+  drawScreen();
+
+  char url[512];
+  snprintf(url, sizeof(url),
+    "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f"
+    "&current=temperature_2m,relative_humidity_2m,apparent_temperature,precipitation,weather_code,"
+    "pressure_msl,wind_speed_10m,wind_direction_10m"
+    "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max"
+    "&timezone=auto&forecast_days=3&wind_speed_unit=kmh",
+    cfg.lat, cfg.lon);
+
+  NetworkClientSecure client;
+  client.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
+  client.setHandshakeTimeout(10);
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
+  http.useHTTP10(true);
+  http.setUserAgent(getUserAgent());
+
+  bool ok = false;
+  WiFi.setSleep(false);
+  if(http.begin(client, url))
+  {
+    int code = http.GET();
+    if(code == HTTP_CODE_OK)
+    {
+      String body = http.getString();
+      const char *j = body.c_str();
+      wx.temp     = jsonNumber(j, "current", "temperature_2m");
+      wx.feels    = jsonNumber(j, "current", "apparent_temperature");
+      wx.humidity = jsonNumber(j, "current", "relative_humidity_2m");
+      wx.pressure = jsonNumber(j, "current", "pressure_msl");
+      wx.wind     = jsonNumber(j, "current", "wind_speed_10m");
+      wx.windDir  = (int)jsonNumber(j, "current", "wind_direction_10m", 0);
+      wx.precip   = jsonNumber(j, "current", "precipitation");
+      wx.code     = (int)jsonNumber(j, "current", "weather_code", -1);
+      const char *t = jsonFind(j, "current", "time");
+      wx.time[0] = '\0';
+      if(t && *t == '"' && strlen(t) >= 17) { memcpy(wx.time, t + 12, 5); wx.time[5] = '\0'; }
+      for(int i = 0 ; i < 3 ; i++)
+      {
+        char date[12];
+        jsonArrayString(j, "daily", "time", i, date, sizeof(date));
+        // "2026-12-18" -> "18/12"
+        if(strlen(date) == 10) snprintf(wx.day[i], sizeof(wx.day[i]), "%.2s/%.2s", date + 8, date + 5);
+        else wx.day[i][0] = '\0';
+        wx.dayCode[i] = (int)jsonArrayNumber(j, "daily", "weather_code", i, -1);
+        wx.dayMax[i]  = jsonArrayNumber(j, "daily", "temperature_2m_max", i);
+        wx.dayMin[i]  = jsonArrayNumber(j, "daily", "temperature_2m_min", i);
+        wx.dayPop[i]  = jsonArrayNumber(j, "daily", "precipitation_probability_max", i);
+      }
+      ok = !isnan(wx.temp);
+      wx.error = ok ? "" : "Resposta invalida";
+    }
+    else wx.error = "Falha no servidor";
+    http.end();
+  }
+  else wx.error = "Falha ao conectar";
+  WiFi.setSleep(true);
+
+  if(ok)
+  {
+    wx.valid = true;
+    wx.fetched = millis();
+    statusShow("Tempo", "Atualizado");
+  }
+  else statusShow("Tempo", wx.error);
+  return ok;
+}
+
+static void drawWeather()
+{
+  char buf[64], ago[8];
+  const char *status = wx.valid ? nowAgo(wx.fetched, ago, sizeof(ago)) : (*wx.error ? wx.error : "");
+  if(wx.valid) { snprintf(buf, sizeof(buf), "atualizado ha %s", status); status = buf; }
+  drawHeader("Tempo", status);
+
+  if(!haveLocation())
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString("Configure latitude e longitude", 160, 70, FONT_SMALL);
+    spr.drawString("na pagina web \"Online\" do radio", 160, 88, FONT_SMALL);
+    return;
+  }
+  if(!wx.valid)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString(*wx.error ? wx.error : "Carregando...", 160, 80, FONT_SMALL);
+    drawFooter("Clique: atualizar  |  segurar: sair");
+    return;
+  }
+
+  // Current conditions
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TH.freq_text, TH.bg);
+  snprintf(buf, sizeof(buf), "%.1f", wx.temp);
+  spr.drawString(buf, 4, 22, FONT_LARGE);
+  int w = spr.textWidth(buf, FONT_LARGE);
+  spr.setTextColor(TH.funit_text, TH.bg);
+  spr.drawString("C", 8 + w, 22, FONT_SMALL);
+  spr.setTextColor(TH.text, TH.bg);
+  spr.drawString(wmoText(wx.code), 4, 50, FONT_SMALL);
+  spr.setTextColor(TH.text_muted, TH.bg);
+  snprintf(buf, sizeof(buf), "Sensacao %.0f C", wx.feels);
+  spr.drawString(buf, 4, 68, FONT_SMALL);
+
+  spr.setTextColor(TH.text, TH.bg);
+  snprintf(buf, sizeof(buf), "Umidade  %.0f %%", wx.humidity);
+  spr.drawString(buf, 150, 22, FONT_SMALL);
+  snprintf(buf, sizeof(buf), "Vento    %.0f km/h %s", wx.wind, compass((wx.windDir + 180) % 360));
+  spr.drawString(buf, 150, 38, FONT_SMALL);
+  snprintf(buf, sizeof(buf), "Pressao  %.0f hPa", wx.pressure);
+  spr.drawString(buf, 150, 54, FONT_SMALL);
+  snprintf(buf, sizeof(buf), "Chuva    %.1f mm", wx.precip);
+  spr.drawString(buf, 150, 70, FONT_SMALL);
+
+  // Three day forecast
+  spr.drawLine(0, 88, 319, 88, TH.menu_border);
+  static const char *labels[] = {"Hoje", "Amanha", nullptr};
+  for(int i = 0 ; i < 3 ; i++)
+  {
+    int x = 4 + i * 106;
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(TH.menu_hdr, TH.bg);
+    spr.drawString(labels[i] ? labels[i] : wx.day[i], x, 92, FONT_SMALL);
+    spr.setTextColor(TH.text, TH.bg);
+    spr.drawString(fitText(wmoText(wx.dayCode[i]), 100, buf, sizeof(buf)), x, 108, FONT_SMALL);
+    spr.setTextColor(TH.freq_text, TH.bg);
+    snprintf(buf, sizeof(buf), "%.0f / %.0f C", wx.dayMax[i], wx.dayMin[i]);
+    spr.drawString(buf, x, 124, FONT_SMALL);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    if(!isnan(wx.dayPop[i])) snprintf(buf, sizeof(buf), "chuva %.0f %%", wx.dayPop[i]);
+    else buf[0] = '\0';
+    spr.drawString(buf, x, 140, FONT_SMALL);
+  }
+  snprintf(buf, sizeof(buf), "Dados de %s | clique: atualizar | segurar: sair", wx.time);
+  drawFooter(buf);
+}
+
+//
+// Propagation (solar data from hamqsl.com) and sunrise/sunset
+//
+
+struct SolarData
+{
+  bool valid = false;
+  uint32_t fetched = 0;
+  uint32_t lastTry = 0;
+  const char *error = "";
+  int sfi = -1, ssn = -1, aIndex = -1, kIndex = -1;
+  char xray[8] = "";
+  char geomag[16] = "";
+  char noise[12] = "";
+  char updated[32] = "";
+  char band[4][2][6];   // [80-40, 30-20, 17-15, 12-10][day, night]
+};
+
+static SolarData solar;
+static const char *solarBands[] = {"80m-40m", "30m-20m", "17m-15m", "12m-10m"};
+
+#define SOLAR_MAX_AGE (30UL * 60UL * 1000UL)
+
+static void xmlTag(const char *xml, const char *tag, char *out, size_t size)
+{
+  char open[32];
+  snprintf(open, sizeof(open), "<%s>", tag);
+  out[0] = '\0';
+  const char *p = strstr(xml, open);
+  if(!p) return;
+  p += strlen(open);
+  while(*p == ' ' || *p == '\n' || *p == '\r') p++;
+  size_t n = 0;
+  while(p[n] && p[n] != '<' && n < size - 1) { out[n] = p[n]; n++; }
+  out[n] = '\0';
+  trim(out);
+}
+
+static void xmlBand(const char *xml, const char *name, const char *time, char *out, size_t size)
+{
+  char pat[64];
+  snprintf(pat, sizeof(pat), "name=\"%s\" time=\"%s\">", name, time);
+  out[0] = '\0';
+  const char *p = strstr(xml, pat);
+  if(!p) return;
+  p += strlen(pat);
+  size_t n = 0;
+  while(p[n] && p[n] != '<' && n < size - 1) { out[n] = p[n]; n++; }
+  out[n] = '\0';
+}
+
+static bool solarFetch()
+{
+  solar.lastTry = millis();
+  if(!wifiOnline()) { solar.error = "Sem Wi-Fi"; return false; }
+  if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) { solar.error = "Relogio nao sincronizado"; return false; }
+
+  statusShow("Propagacao", "Atualizando...", 0);
+  drawScreen();
+
+  NetworkClientSecure client;
+  client.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
+  client.setHandshakeTimeout(10);
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(8000);
+  http.useHTTP10(true);
+  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
+  http.setUserAgent(getUserAgent());
+
+  bool ok = false;
+  WiFi.setSleep(false);
+  if(http.begin(client, "https://www.hamqsl.com/solarxml.php"))
+  {
+    if(http.GET() == HTTP_CODE_OK)
+    {
+      String body = http.getString();
+      const char *x = body.c_str();
+      char v[32];
+      xmlTag(x, "solarflux", v, sizeof(v)); solar.sfi = *v ? atoi(v) : -1;
+      xmlTag(x, "sunspots", v, sizeof(v));  solar.ssn = *v ? atoi(v) : -1;
+      xmlTag(x, "aindex", v, sizeof(v));    solar.aIndex = *v ? atoi(v) : -1;
+      xmlTag(x, "kindex", v, sizeof(v));    solar.kIndex = *v ? atoi(v) : -1;
+      xmlTag(x, "xray", solar.xray, sizeof(solar.xray));
+      xmlTag(x, "geomagfield", solar.geomag, sizeof(solar.geomag));
+      xmlTag(x, "signalnoise", solar.noise, sizeof(solar.noise));
+      xmlTag(x, "updated", solar.updated, sizeof(solar.updated));
+      for(int i = 0 ; i < 4 ; i++)
+      {
+        xmlBand(x, solarBands[i], "day", solar.band[i][0], sizeof(solar.band[i][0]));
+        xmlBand(x, solarBands[i], "night", solar.band[i][1], sizeof(solar.band[i][1]));
+      }
+      ok = solar.sfi > 0;
+      solar.error = ok ? "" : "Resposta invalida";
+    }
+    else solar.error = "Falha no servidor";
+    http.end();
+  }
+  else solar.error = "Falha ao conectar";
+  WiFi.setSleep(true);
+
+  if(ok)
+  {
+    solar.valid = true;
+    solar.fetched = millis();
+    statusShow("Propagacao", "Atualizado");
+  }
+  else statusShow("Propagacao", solar.error);
+  return ok;
+}
+
+// Sunrise/sunset in UTC hours for today ("Almanac for Computers" method).
+// Returns false for polar day/night.
+static bool sunTimes(float lat, float lon, float &riseUtc, float &setUtc)
+{
+  time_t now = time(NULL);
+  struct tm t;
+  gmtime_r(&now, &t);
+  const float rad = M_PI / 180.0f;
+  int n = t.tm_yday + 1;
+  float lngHour = lon / 15.0f;
+
+  for(int k = 0 ; k < 2 ; k++)
+  {
+    bool rising = k == 0;
+    float tt = n + ((rising ? 6.0f : 18.0f) - lngHour) / 24.0f;
+    float m = 0.9856f * tt - 3.289f;
+    float l = fmodf(m + 1.916f * sinf(m * rad) + 0.020f * sinf(2 * m * rad) + 282.634f + 360.0f, 360.0f);
+    float ra = fmodf(atanf(0.91764f * tanf(l * rad)) / rad + 360.0f, 360.0f);
+    ra += floorf(l / 90.0f) * 90.0f - floorf(ra / 90.0f) * 90.0f;
+    ra /= 15.0f;
+    float sinDec = 0.39782f * sinf(l * rad);
+    float cosDec = cosf(asinf(sinDec));
+    float cosH = (cosf(90.833f * rad) - sinDec * sinf(lat * rad)) / (cosDec * cosf(lat * rad));
+    if(cosH > 1 || cosH < -1) return false;
+    float h = rising ? 360.0f - acosf(cosH) / rad : acosf(cosH) / rad;
+    h /= 15.0f;
+    float ut = fmodf(h + ra - 0.06571f * tt - 6.622f - lngHour + 48.0f, 24.0f);
+    if(rising) riseUtc = ut; else setUtc = ut;
+  }
+  return true;
+}
+
+// Is the sun up at the given location right now?
+static bool isDaytime(float lat, float lon)
+{
+  float rise, set;
+  time_t now = time(NULL);
+  struct tm t;
+  gmtime_r(&now, &t);
+  float h = t.tm_hour + t.tm_min / 60.0f;
+  if(!sunTimes(lat, lon, rise, set))
+  {
+    // Polar: fall back to local solar time
+    float solarHour = fmodf(h + lon / 15.0f + 24.0f, 24.0f);
+    return solarHour >= 6 && solarHour < 18;
+  }
+  return rise < set ? (h >= rise && h < set) : (h >= rise || h < set);
+}
+
+static void formatLocal(float utcHours, char *buf, size_t size)
+{
+  int minutes = (int)lroundf(utcHours * 60) + getCurrentUTCOffset() * 15;
+  minutes = ((minutes % 1440) + 1440) % 1440;
+  snprintf(buf, size, "%02d:%02d", minutes / 60, minutes % 60);
+}
+
+static uint16_t conditionColor(const char *c)
+{
+  if(!strcasecmp(c, "Good")) return TH.rf_icon_conn;
+  if(!strcasecmp(c, "Poor")) return TH.text_warn;
+  return TH.text;
+}
+
+static const char *conditionText(const char *c)
+{
+  if(!strcasecmp(c, "Good")) return "Boa";
+  if(!strcasecmp(c, "Fair")) return "Regular";
+  if(!strcasecmp(c, "Poor")) return "Ruim";
+  return *c ? c : "?";
+}
+
+static void drawPropagation()
+{
+  char buf[64], ago[8];
+  if(solar.valid) snprintf(buf, sizeof(buf), "atualizado ha %s", nowAgo(solar.fetched, ago, sizeof(ago)));
+  else snprintf(buf, sizeof(buf), "%s", *solar.error ? solar.error : "Carregando...");
+  drawHeader("Propagacao HF", buf);
+
+  if(solar.valid)
+  {
+    spr.setTextDatum(TL_DATUM);
+    const struct { const char *label; int value; } nums[] = {
+      {"SFI", solar.sfi}, {"SSN", solar.ssn}, {"A", solar.aIndex}, {"K", solar.kIndex}
+    };
+    for(int i = 0 ; i < 4 ; i++)
+    {
+      spr.setTextColor(TH.text_muted, TH.bg);
+      spr.drawString(nums[i].label, 4, 22 + i * 16, FONT_SMALL);
+      spr.setTextColor(i == 3 && nums[i].value >= 5 ? TH.text_warn : TH.freq_text, TH.bg);
+      snprintf(buf, sizeof(buf), "%d", nums[i].value);
+      spr.drawString(buf, 40, 22 + i * 16, FONT_SMALL);
+    }
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString("Raio-X", 4, 86, FONT_SMALL);
+    spr.drawString("Ruido", 4, 102, FONT_SMALL);
+    spr.setTextColor(TH.text, TH.bg);
+    spr.drawString(solar.xray, 56, 86, FONT_SMALL);
+    spr.drawString(solar.noise, 56, 102, FONT_SMALL);
+    spr.drawString(fitText(solar.geomag, 100, buf, sizeof(buf)), 4, 118, FONT_SMALL);
+
+    // Band conditions table
+    spr.setTextColor(TH.menu_hdr, TH.bg);
+    spr.drawString("Banda", 128, 22, FONT_SMALL);
+    spr.drawString("Dia", 206, 22, FONT_SMALL);
+    spr.drawString("Noite", 264, 22, FONT_SMALL);
+    for(int i = 0 ; i < 4 ; i++)
+    {
+      int y = 40 + i * 18;
+      spr.setTextColor(TH.text, TH.bg);
+      spr.drawString(solarBands[i], 128, y, FONT_SMALL);
+      for(int d = 0 ; d < 2 ; d++)
+      {
+        spr.setTextColor(conditionColor(solar.band[i][d]), TH.bg);
+        spr.drawString(conditionText(solar.band[i][d]), d ? 264 : 206, y, FONT_SMALL);
+      }
+    }
+  }
+  else
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString(*solar.error ? solar.error : "Carregando...", 160, 70, FONT_SMALL);
+  }
+
+  // Sun at the receiver location
+  if(haveLocation() && clockAvailable())
+  {
+    float rise, set;
+    char r[8], s[8];
+    spr.setTextDatum(TL_DATUM);
+    if(sunTimes(cfg.lat, cfg.lon, rise, set))
+    {
+      formatLocal(rise, r, sizeof(r));
+      formatLocal(set, s, sizeof(s));
+      snprintf(buf, sizeof(buf), "Sol nasce %s  se poe %s  (agora: %s)", r, s, isDaytime(cfg.lat, cfg.lon) ? "dia" : "noite");
+    }
+    else snprintf(buf, sizeof(buf), "Agora: %s", isDaytime(cfg.lat, cfg.lon) ? "dia" : "noite");
+    spr.setTextColor(TH.text, TH.bg);
+    spr.drawString(buf, 128, 118, FONT_SMALL);
+  }
+  drawFooter("Fonte: hamqsl.com | clique: atualizar | segurar: sair");
+}
+
+//
+// On air now: EiBi schedule + prediction score + measured signal
+//
+
+#define ONAIR_MAX      60
+#define ONAIR_COLLECT 400
+
+struct OnAirItem
+{
+  uint16_t freq;      // kHz
+  int16_t score;      // Predicted
+  uint8_t rssi, snr;
+  bool measured;
+  bool here;          // Aimed at South America/Brazil
+  char name[26];
+  char lang[4];
+  char target[6];
+};
+
+static OnAirItem *onAir = nullptr;
+static OnAirItem *onAirTmp = nullptr;
+static int onAirCount = 0;
+static int onAirSel = 0;    // 0 = "measure" action row
+static int onAirTop = 0;
+static uint32_t onAirMeasured = 0;
+static const char *onAirError = "";
+
+static bool targetIsHere(const char *t)
+{
+  static const char *here[] = {"SAm", "LAm", "Am", "B", "SA", "AmS"};
+  for(auto h : here) if(!strcmp(t, h)) return true;
+  return false;
+}
+
+static int16_t onAirScore(const StationSchedule *e, bool day)
+{
+  float mhz = e->freq / 1000.0f;
+  int score = 0;
+  if(targetIsHere(e->target)) score += 40;
+  if(!strcmp(e->lang, "P")) score += 8;
+  else if(!strcmp(e->lang, "S")) score += 4;
+
+  if(day)
+  {
+    if(mhz > 11.5f) score += 20;
+    else if(mhz > 9.0f) score += 10;
+    else if(mhz < 7.0f) score -= 20;
+  }
+  else
+  {
+    if(mhz < 10.0f) score += 20;
+    else if(mhz < 14.0f) score += 5;
+    else score -= 15;
+  }
+
+  if(solar.valid)
+  {
+    if(day && solar.sfi >= 150 && mhz > 15.0f) score += 10;
+    if(solar.sfi > 0 && solar.sfi < 90 && mhz > 17.0f) score -= 15;
+    if(solar.kIndex >= 5) score -= 10;
+  }
+  return score;
+}
+
+struct OnAirCollect { int count; bool day; };
+
+static bool onAirVisit(const StationSchedule *e, void *context)
+{
+  OnAirCollect *c = (OnAirCollect *)context;
+  if(e->freq < 2300 || e->freq > 26100) return true;
+
+  int16_t score = onAirScore(e, c->day);
+  // One entry per frequency: keep the best scored one
+  for(int i = 0 ; i < c->count ; i++)
+  {
+    if(onAirTmp[i].freq == e->freq)
+    {
+      if(score > onAirTmp[i].score)
+      {
+        onAirTmp[i].score = score;
+        strncpy(onAirTmp[i].name, e->name, sizeof(onAirTmp[i].name) - 1);
+        strncpy(onAirTmp[i].lang, e->lang, sizeof(onAirTmp[i].lang) - 1);
+        strncpy(onAirTmp[i].target, e->target, sizeof(onAirTmp[i].target) - 1);
+        onAirTmp[i].here = targetIsHere(e->target);
+      }
+      return true;
+    }
+  }
+  if(c->count >= ONAIR_COLLECT) return true;
+
+  OnAirItem &it = onAirTmp[c->count++];
+  memset(&it, 0, sizeof(it));
+  it.freq = e->freq;
+  it.score = score;
+  it.here = targetIsHere(e->target);
+  strncpy(it.name, e->name, sizeof(it.name) - 1);
+  strncpy(it.lang, e->lang, sizeof(it.lang) - 1);
+  strncpy(it.target, e->target, sizeof(it.target) - 1);
+  return true;
+}
+
+static int cmpScore(const void *a, const void *b)
+{
+  const OnAirItem *x = (const OnAirItem *)a, *y = (const OnAirItem *)b;
+  if(x->score != y->score) return y->score - x->score;
+  return x->freq - y->freq;
+}
+
+static int cmpFreq(const void *a, const void *b)
+{
+  return ((const OnAirItem *)a)->freq - ((const OnAirItem *)b)->freq;
+}
+
+static int cmpSignal(const void *a, const void *b)
+{
+  const OnAirItem *x = (const OnAirItem *)a, *y = (const OnAirItem *)b;
+  if(x->snr != y->snr) return y->snr - x->snr;
+  if(x->rssi != y->rssi) return y->rssi - x->rssi;
+  return y->score - x->score;
+}
+
+static void onAirBuild()
+{
+  onAirCount = 0;
+  onAirSel = onAirTop = 0;
+  onAirMeasured = 0;
+  uint8_t hour, minute;
+  if(!eibiAvailable()) { onAirError = "Carregue a EiBi (Settings > Load EiBi)"; return; }
+  if(!clockGetHM(&hour, &minute)) { onAirError = "Relogio nao sincronizado"; return; }
+
+  OnAirCollect c = {0, haveLocation() ? isDaytime(cfg.lat, cfg.lon) : (hour >= 9 && hour < 21)};
+  eibiForEachNow(hour, minute, onAirVisit, &c);
+  qsort(onAirTmp, c.count, sizeof(OnAirItem), cmpScore);
+  onAirCount = c.count < ONAIR_MAX ? c.count : ONAIR_MAX;
+  memcpy(onAir, onAirTmp, onAirCount * sizeof(OnAirItem));
+  onAirError = onAirCount ? "" : "Nada na grade agora";
+}
+
+struct OnAirGroup { int first, last; };
+
+static bool onAirSample(uint32_t freq, uint8_t rssi, uint8_t snr, void *context)
+{
+  OnAirGroup *g = (OnAirGroup *)context;
+  uint32_t khz = freq / 1000;
+  for(int i = g->first ; i <= g->last ; i++)
+    if(onAir[i].freq == khz)
+    {
+      onAir[i].rssi = rssi;
+      onAir[i].snr = snr;
+      onAir[i].measured = true;
+    }
+  return true;
+}
+
+static void onAirMeasure()
+{
+  if(!onAirCount) return;
+  qsort(onAir, onAirCount, sizeof(OnAirItem), cmpFreq);
+  for(int i = 0 ; i < onAirCount ; i++) onAir[i].measured = false;
+
+  char msg[40];
+  int done = 0;
+  bool aborted = false;
+  for(int i = 0 ; i < onAirCount && !aborted ; )
+  {
+    // Group nearby channels on a 5 kHz grid into one sweep
+    int j = i;
+    while(j + 1 < onAirCount &&
+          onAir[j + 1].freq - onAir[j].freq <= 15 &&
+          (onAir[j + 1].freq - onAir[i].freq) % 5 == 0 &&
+          onAir[j + 1].freq - onAir[i].freq <= 60) j++;
+
+    snprintf(msg, sizeof(msg), "Medindo %d/%d...", done + 1, onAirCount);
+    statusShow("No ar agora", msg, 0);
+
+    OnAirGroup g = {i, j};
+    uint32_t from = onAir[i].freq * 1000UL, to = onAir[j].freq * 1000UL;
+    uint32_t step = i == j ? 1000 : 5000;
+    // False means the button was pressed (or a tune failed): stop measuring
+    if(!scanBandRange(from, to, step, 0, onAirSample, &g)) aborted = true;
+    done += j - i + 1;
+    i = j + 1;
+  }
+
+  qsort(onAir, onAirCount, sizeof(OnAirItem), cmpSignal);
+  onAirMeasured = millis();
+  onAirSel = 1;
+  onAirTop = 0;
+  statusShow("No ar agora", aborted ? "Medicao interrompida" : "Pronto: ordenado por sinal");
+}
+
+static void drawOnAir()
+{
+  char title[48], buf[48];
+  snprintf(title, sizeof(title), "No ar agora  %d", onAirCount);
+  char ago[8];
+  const char *status = onAirMeasured ? nowAgo(onAirMeasured, ago, sizeof(ago)) : "previsao";
+  if(onAirMeasured) { snprintf(buf, sizeof(buf), "medido ha %s", status); status = buf; }
+  drawHeader(title, status);
+
+  if(!onAirCount)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString(onAirError, 160, 80, FONT_SMALL);
+    drawFooter("Clique: atualizar  |  segurar: sair");
+    return;
+  }
+
+  // Row 0 is the action, rows 1.. are stations
+  int total = onAirCount + 1;
+  listScroll(onAirSel, onAirTop, total, 0);
+  for(int row = 0 ; row < LIST_ROWS && onAirTop + row < total ; row++)
+  {
+    int idx = onAirTop + row;
+    bool sel = idx == onAirSel;
+    int y = LIST_Y + row * ROW_H;
+    drawRowBg(row, sel);
+    uint16_t bg = sel ? TH.menu_hl_bg : TH.bg;
+
+    if(idx == 0)
+    {
+      spr.setTextDatum(TL_DATUM);
+      spr.setTextColor(sel ? TH.menu_hl_text : TH.menu_hdr, bg);
+      spr.drawString(onAirMeasured ? "> Medir de novo" : "> Medir sinais agora", 4, y, FONT_SMALL);
+      continue;
+    }
+
+    const OnAirItem &it = onAir[idx - 1];
+    spr.setTextDatum(TR_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.freq_text, bg);
+    snprintf(buf, sizeof(buf), "%u", it.freq);
+    spr.drawString(buf, 44, y, FONT_SMALL);
+
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : (it.here ? TH.rf_icon_conn : TH.text_muted), bg);
+    spr.drawString(it.here ? "*" : " ", 48, y, FONT_SMALL);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text, bg);
+    spr.drawString(fitText(it.name, 168, buf, sizeof(buf)), 58, y, FONT_SMALL);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    spr.drawString(it.lang, 232, y, FONT_SMALL);
+
+    spr.setTextDatum(TR_DATUM);
+    if(it.measured)
+    {
+      spr.setTextColor(sel ? TH.menu_hl_text : (it.snr >= 10 ? TH.rf_icon_conn : it.snr >= 3 ? TH.text : TH.text_muted), bg);
+      snprintf(buf, sizeof(buf), "%udB", it.snr);
+    }
+    else
+    {
+      spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+      snprintf(buf, sizeof(buf), onAirMeasured ? "--" : "%+d", it.score);
+    }
+    spr.drawString(buf, 318, y, FONT_SMALL);
+  }
+
+  if(onAirSel > 0 && onAirSel <= onAirCount)
+  {
+    const OnAirItem &it = onAir[onAirSel - 1];
+    char foot[80];
+    if(it.measured)
+      snprintf(foot, sizeof(foot), "alvo %s, RSSI %u dBuV | clique: sintonizar", it.target[0] ? it.target : "?", it.rssi);
+    else
+      snprintf(foot, sizeof(foot), "alvo %s, idioma %s | clique: sintonizar", it.target[0] ? it.target : "?", it.lang[0] ? it.lang : "?");
+    drawFooter(foot);
+  }
+  else drawFooter("* = dirigida a America do Sul | clique: medir | segurar: sair");
+}
+
+//
+// Public interface
+//
+
+void onlineInit()
+{
+  dxSpots = (DxSpot *)ps_calloc(DX_MAX_SPOTS, sizeof(DxSpot));
+  onAir = (OnAirItem *)ps_calloc(ONAIR_MAX, sizeof(OnAirItem));
+  onAirTmp = (OnAirItem *)ps_calloc(ONAIR_COLLECT, sizeof(OnAirItem));
+  aprsStations = (AprsStation *)ps_calloc(APRS_MAX_STATIONS, sizeof(AprsStation));
+  onlineLoadConfig();
+}
+
+bool onlineIsScreen(uint16_t cmd)
+{
+  return cmd == CMD_DXCLUSTER || cmd == CMD_APRS || cmd == CMD_WEATHER ||
+         cmd == CMD_ONAIR || cmd == CMD_PROPAG;
+}
+
+void onlineOpen(uint16_t cmd)
+{
+  currentCmd = cmd;
+  if(cmd == CMD_DXCLUSTER) dxLink.lastUse = millis();
+  if(cmd == CMD_APRS) aprsLink.lastUse = millis();
+  if(cmd == CMD_ONAIR && onAir && onAirTmp) onAirBuild();
+}
+
+bool onlineTick()
+{
+  bool redraw = false;
+
+  if(reloadPending.exchange(false))
+  {
+    onlineLoadConfig();
+    linkClose(dxLink);
+    linkClose(aprsLink);
+    aprsCount = aprsSel = aprsTop = 0;
+    wx.valid = false;
+    wx.lastTry = 0;
+    redraw = true;
+  }
+
+  if(!dxSpots || !aprsStations) return redraw;
+
+  bool dxOpen = currentCmd == CMD_DXCLUSTER;
+  bool aprsOpen = currentCmd == CMD_APRS;
+  bool dxNew = dxTick(dxOpen);
+  bool aprsNew = aprsTick(aprsOpen);
+  redraw |= (dxNew && dxOpen) || (aprsNew && aprsOpen);
+
+  if(currentCmd == CMD_WEATHER)
+  {
+    uint32_t now = millis();
+    bool stale = !wx.valid || now - wx.fetched > WX_MAX_AGE;
+    if(stale && (!wx.lastTry || now - wx.lastTry > WX_RETRY))
+    {
+      weatherFetch();
+      redraw = true;
+    }
+
+    // Refresh "updated N minutes ago"
+    static uint32_t lastClock = 0;
+    if(now - lastClock > 30000) { lastClock = now; redraw = true; }
+  }
+  else if(currentCmd == CMD_PROPAG)
+  {
+    uint32_t now = millis();
+    bool stale = !solar.valid || now - solar.fetched > SOLAR_MAX_AGE;
+    if(stale && (!solar.lastTry || now - solar.lastTry > WX_RETRY))
+    {
+      solarFetch();
+      redraw = true;
+    }
+    static uint32_t lastClock = 0;
+    if(now - lastClock > 30000) { lastClock = now; redraw = true; }
+  }
+  else if(currentCmd == CMD_ONAIR)
+  {
+    static uint32_t lastAge = 0;
+    uint32_t now = millis();
+    if(now - lastAge > 15000) { lastAge = now; redraw = true; }
+  }
+  else if(aprsOpen || dxOpen)
+  {
+    // Refresh ages every few seconds
+    static uint32_t lastAge = 0;
+    uint32_t now = millis();
+    if(now - lastAge > 5000) { lastAge = now; redraw = true; }
+  }
+
+  return redraw;
+}
+
+void drawOnline(uint16_t cmd)
+{
+  switch(cmd)
+  {
+    case CMD_DXCLUSTER: drawDx(); break;
+    case CMD_APRS:      drawAprs(); break;
+    case CMD_WEATHER:   drawWeather(); break;
+    case CMD_ONAIR:     drawOnAir(); break;
+    case CMD_PROPAG:    drawPropagation(); break;
+  }
+  // Status messages (tuning, weather updates) on top
+  if(statusLines[0][0])
+  {
+    spr.fillRoundRect(40, 60, 240, 46, 4, TH.menu_bg);
+    spr.drawRoundRect(40, 60, 240, 46, 4, TH.menu_border);
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.menu_hdr, TH.menu_bg);
+    spr.drawString(statusLines[0], 160, 73, FONT_SMALL);
+    spr.setTextColor(TH.menu_item, TH.menu_bg);
+    spr.drawString(statusLines[1], 160, 92, FONT_SMALL);
+  }
+  spr.pushSprite(0, 0);
+}
+
+void onlineRotate(uint16_t cmd, int16_t enc)
+{
+  if(cmd == CMD_DXCLUSTER) listScroll(dxSel, dxTop, dxCount, enc);
+  else if(cmd == CMD_APRS) listScroll(aprsSel, aprsTop, aprsCount, enc);
+  else if(cmd == CMD_ONAIR && onAirCount) listScroll(onAirSel, onAirTop, onAirCount + 1, enc);
+}
+
+// Click: action (tune / refresh); short press (hold ~0.5 s): leave the screen
+bool onlineClick(uint16_t cmd, bool shortPress)
+{
+  if(shortPress)
+  {
+    currentCmd = CMD_NONE;
+    return true;
+  }
+
+  switch(cmd)
+  {
+    case CMD_DXCLUSTER:
+      if(dxCount && dxSel < dxCount)
+      {
+        dxTune(dxSpots[dxSel]);
+        currentCmd = CMD_NONE;
+      }
+      else currentCmd = CMD_NONE;
+      break;
+    case CMD_WEATHER:
+      weatherFetch();
+      break;
+    case CMD_PROPAG:
+      solarFetch();
+      break;
+    case CMD_ONAIR:
+      if(!onAirCount) onAirBuild();
+      else if(onAirSel == 0) onAirMeasure();
+      else
+      {
+        const OnAirItem &it = onAir[onAirSel - 1];
+        if(setVfoFrequency(vfoIdx, it.freq * 1000UL, AM))
+        {
+          char msg[40];
+          snprintf(msg, sizeof(msg), "%u kHz %s", it.freq, it.name);
+          statusShow("No ar agora", msg);
+          currentCmd = CMD_NONE;
+        }
+        else statusShow("No ar agora", "Fora das bandas");
+      }
+      break;
+    default:
+      currentCmd = CMD_NONE;
+      break;
+  }
+  return true;
+}

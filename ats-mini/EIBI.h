@@ -16,6 +16,8 @@ struct StationSchedule
   int8_t   end_h;       // Ending hour
   int8_t   end_m;       // Ending minute
   char     name[32];    // Station name (UTF-8)
+  char     lang[4];     // EiBi language code
+  char     target[6];   // EiBi target area code
 };
 
 bool eibiAvailable();
@@ -24,5 +26,7 @@ const StationSchedule *eibiLookup(uint16_t freq, uint8_t hour, uint8_t minute, s
 const StationSchedule *eibiPrev(uint16_t freq, uint8_t hour, uint8_t minute, size_t *offset);
 const StationSchedule *eibiNext(uint16_t freq, uint8_t hour, uint8_t minute, size_t *offset);
 const StationSchedule *eibiAtSameFreq(uint8_t hour, uint8_t minute, size_t *offset, bool same);
+// Call visit() for every entry on the air at the given UTC time; stop when it returns false
+bool eibiForEachNow(uint8_t hour, uint8_t minute, bool (*visit)(const StationSchedule *entry, void *context), void *context);
 
 #endif // EIBI_H

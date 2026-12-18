@@ -5,6 +5,7 @@
 #include "Menu.h"
 #include "BleMode.h"
 #include "Draw.h"
+#include "Online.h"
 
 //
 // Draw preferences write indicator
@@ -450,6 +451,13 @@ void drawScreen()
 
   // Clear screen buffer
   spr.fillSprite(TH.bg);
+
+  // Online services use the whole screen
+  if(onlineIsScreen(currentCmd))
+  {
+    drawOnline(currentCmd);
+    return;
+  }
 
   // About screen is a special case
   if(currentCmd==CMD_ABOUT)

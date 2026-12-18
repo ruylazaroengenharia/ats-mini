@@ -19,6 +19,7 @@
 #include "TcpMode.h"
 #include "Splash.h"
 #include "Web.h"
+#include "Online.h"
 #include <stdlib.h>
 #include <time.h>
 
@@ -272,6 +273,7 @@ void setup()
   if(receiverName.isEmpty()) receiverName = RECEIVER_NAME;
 
   // Connect WiFi, if necessary
+  onlineInit();
   netInit(wifiModeIdx);
 
   // Start Bluetooth LE, if necessary
@@ -828,7 +830,8 @@ void loop()
   // Disable commands control
   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
   {
-    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY)
+    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY &&
+       !onlineIsScreen(currentCmd))
     {
       currentCmd = CMD_NONE;
       needRedraw = true;
@@ -872,6 +875,9 @@ void loop()
   // Apply queued web operations, then advance WiFi and time synchronization.
   needRedraw |= webTick();
   needRedraw |= netTickTime();
+
+  // DX Cluster, APRS-IS and weather clients
+  needRedraw |= onlineTick();
 
   // Update clock display
   needRedraw |= clockUpdate();
