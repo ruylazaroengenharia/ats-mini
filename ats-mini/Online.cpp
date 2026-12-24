@@ -1646,6 +1646,334 @@ static void drawOnAir()
 }
 
 //
+// Zumbido DX: endless runner with the angry radio bee
+//
+
+#define GAME_FRAME_MS   40
+#define GAME_GROUND_Y  142
+#define GAME_BEE_X      52
+#define GAME_MAX_OBS     4
+
+#define BEE_AMBER  0xFD20
+#define BEE_BLACK  0x0000
+#define BEE_WHITE  0xFFFF
+#define BEE_WING   0xC7FF
+
+enum { OBS_MAST = 0, OBS_TWIN, OBS_QRM };
+
+struct GameObstacle
+{
+  bool active;
+  uint8_t type;
+  float x;
+  int16_t w, h;   // Size
+  int16_t y;      // Top (QRM only)
+};
+
+static struct
+{
+  bool started = false;
+  bool running = false;
+  bool over = false;
+  bool record = false;
+  uint32_t lastFrame = 0;
+  uint32_t frames = 0;
+  float speed = 4.0f;
+  float beeY = GAME_GROUND_Y;   // Bottom of the bee
+  float vy = 0;
+  float distance = 0;
+  float dial = 0;
+  uint32_t score = 0;
+  uint32_t best = 0;
+  bool bestLoaded = false;
+  GameObstacle obs[GAME_MAX_OBS];
+} game;
+
+static void gameLoadBest()
+{
+  if(game.bestLoaded) return;
+  Preferences p;
+  p.begin(ONLINE_PREFS_NS, true, STORAGE_PARTITION);
+  game.best = p.getULong("gamehi", 0);
+  p.end();
+  game.bestLoaded = true;
+}
+
+static void gameSaveBest()
+{
+  Preferences p;
+  p.begin(ONLINE_PREFS_NS, false, STORAGE_PARTITION);
+  p.putULong("gamehi", game.best);
+  p.end();
+}
+
+static void gameReset()
+{
+  memset(game.obs, 0, sizeof(game.obs));
+  game.speed = 4.0f;
+  game.beeY = GAME_GROUND_Y;
+  game.vy = 0;
+  game.distance = 0;
+  game.score = 0;
+  game.frames = 0;
+  game.over = false;
+  game.record = false;
+  game.running = true;
+  game.started = true;
+  game.lastFrame = millis();
+}
+
+static bool gameOnGround() { return game.beeY >= GAME_GROUND_Y - 0.5f; }
+
+static void gameJump()
+{
+  if(!game.running || game.over) return;
+  if(gameOnGround()) game.vy = -10.8f;
+}
+
+static void gameSpawn()
+{
+  // Find the rightmost obstacle
+  float lastX = -1000;
+  for(auto &o : game.obs) if(o.active && o.x > lastX) lastX = o.x + o.w;
+
+  float minGap = 120 + game.speed * 14;
+  float gap = minGap + random(0, 140);
+  if(lastX > 320 - gap) return;
+
+  for(auto &o : game.obs)
+  {
+    if(o.active) continue;
+    o.active = true;
+    o.x = 324;
+    int r = random(0, 100);
+    if(game.score > 250 && r < 25)
+    {
+      // Static crash at head height: stay on the ground
+      o.type = OBS_QRM;
+      o.w = 22;
+      o.h = 14;
+      o.y = GAME_GROUND_Y - 44 - random(0, 8);
+    }
+    else if(game.score > 120 && r < 50)
+    {
+      o.type = OBS_TWIN;
+      o.w = 30;
+      o.h = 22 + random(0, 10);
+      o.y = GAME_GROUND_Y - o.h;
+    }
+    else
+    {
+      o.type = OBS_MAST;
+      o.w = 12;
+      o.h = 20 + random(0, 22);
+      o.y = GAME_GROUND_Y - o.h;
+    }
+    return;
+  }
+}
+
+static bool gameHit(const GameObstacle &o)
+{
+  // Bee hitbox, a bit smaller than the drawing to be fair
+  float bx0 = GAME_BEE_X - 9, bx1 = GAME_BEE_X + 14;
+  float by1 = game.beeY - 2, by0 = game.beeY - 18;
+  float ox0 = o.x + 2, ox1 = o.x + o.w - 2;
+  float oy0 = o.y + 2, oy1 = o.type == OBS_QRM ? o.y + o.h - 2 : GAME_GROUND_Y;
+  return bx1 > ox0 && bx0 < ox1 && by1 > oy0 && by0 < oy1;
+}
+
+static void gameStep()
+{
+  uint32_t now = millis();
+  float dt = (now - game.lastFrame) / (float)GAME_FRAME_MS;
+  if(dt > 3) dt = 3; // After a slow draw or a pause
+  game.lastFrame = now;
+  game.frames++;
+
+  if(!game.running || game.over) return;
+
+  // Bee physics
+  game.vy += 0.95f * dt;
+  game.beeY += game.vy * dt;
+  if(game.beeY >= GAME_GROUND_Y) { game.beeY = GAME_GROUND_Y; game.vy = 0; }
+
+  // World scroll
+  float dx = game.speed * dt;
+  game.distance += dx;
+  game.dial = fmodf(game.dial + dx, 50.0f);
+  game.score = (uint32_t)(game.distance / 8);
+  game.speed = fminf(10.0f, 4.0f + game.distance / 2500.0f);
+
+  for(auto &o : game.obs)
+  {
+    if(!o.active) continue;
+    o.x -= dx;
+    if(o.x + o.w < -4) o.active = false;
+    else if(gameHit(o))
+    {
+      game.over = true;
+      game.running = false;
+      if(game.score > game.best)
+      {
+        game.best = game.score;
+        game.record = true;
+        gameSaveBest();
+      }
+    }
+  }
+  gameSpawn();
+}
+
+static void drawBee(int x, int y, bool flap, bool dead)
+{
+  // y is the bottom of the bee
+  int cy = y - 10;
+  // Wings (behind)
+  int wy = flap ? 7 : 4;
+  spr.fillEllipse(x - 2, cy - 9, 6, wy, BEE_WING);
+  spr.drawEllipse(x - 2, cy - 9, 6, wy, BEE_WHITE);
+  spr.fillEllipse(x + 4, cy - 10, 5, wy - 1, BEE_WING);
+  // Stinger
+  spr.fillTriangle(x - 13, cy + 1, x - 20, cy + 4, x - 12, cy + 4, BEE_BLACK);
+  spr.drawLine(x - 13, cy + 1, x - 20, cy + 4, BEE_WHITE);
+  // Body with stripes
+  spr.fillEllipse(x - 2, cy + 2, 12, 8, BEE_AMBER);
+  spr.fillRect(x - 8, cy - 5, 3, 14, BEE_BLACK);
+  spr.fillRect(x - 1, cy - 6, 3, 16, BEE_BLACK);
+  spr.drawEllipse(x - 2, cy + 2, 12, 8, BEE_WHITE);
+  // Head
+  spr.fillCircle(x + 12, cy - 3, 7, BEE_AMBER);
+  spr.drawCircle(x + 12, cy - 3, 7, BEE_WHITE);
+  // Antennas
+  spr.drawLine(x + 10, cy - 9, x + 7, cy - 16, BEE_BLACK);
+  spr.drawLine(x + 14, cy - 9, x + 16, cy - 16, BEE_BLACK);
+  spr.fillCircle(x + 7, cy - 16, 1, TH.scale_pointer);
+  spr.fillCircle(x + 16, cy - 16, 1, TH.scale_pointer);
+  if(dead)
+  {
+    // X eyes
+    spr.drawLine(x + 12, cy - 6, x + 16, cy - 2, BEE_BLACK);
+    spr.drawLine(x + 16, cy - 6, x + 12, cy - 2, BEE_BLACK);
+  }
+  else
+  {
+    // Angry eye and eyebrow
+    spr.fillCircle(x + 14, cy - 3, 2, BEE_WHITE);
+    spr.fillCircle(x + 15, cy - 3, 1, BEE_BLACK);
+    spr.drawLine(x + 11, cy - 8, x + 17, cy - 5, BEE_BLACK);
+    spr.drawLine(x + 11, cy - 7, x + 17, cy - 4, BEE_BLACK);
+  }
+  // Teeth
+  spr.fillRect(x + 13, cy + 1, 5, 2, BEE_WHITE);
+}
+
+static void drawMast(int x, int top, int w, bool light)
+{
+  int bottom = GAME_GROUND_Y;
+  uint16_t c = TH.text;
+  int mid = x + w / 2;
+  // Tapered lattice tower
+  spr.drawLine(x, bottom, mid - 1, top, c);
+  spr.drawLine(x + w, bottom, mid + 1, top, c);
+  for(int y = bottom - 6 ; y > top + 2 ; y -= 6)
+  {
+    float k = (float)(bottom - y) / (bottom - top);
+    int l = x + (int)((mid - 1 - x) * k);
+    int r = x + w - (int)((x + w - mid - 1) * k);
+    spr.drawLine(l, y, r, y + 6 > bottom ? bottom : y + 6, c);
+    spr.drawLine(r, y, l, y + 6 > bottom ? bottom : y + 6, c);
+  }
+  // Aircraft warning light
+  spr.fillCircle(mid, top - 2, 2, light ? TH.scale_pointer : TH.text_muted);
+}
+
+static void drawQrm(int x, int y, int w, int h, uint32_t frames)
+{
+  // Zig-zag static crash
+  uint16_t c = (frames / 3) & 1 ? TH.text_warn : TH.freq_text;
+  int px = x, py = y + h / 2;
+  for(int i = 1 ; i <= 6 ; i++)
+  {
+    int nx = x + i * w / 6;
+    int ny = y + ((i + frames / 2) % 2 ? 0 : h);
+    spr.drawLine(px, py, nx, ny, c);
+    spr.drawLine(px, py + 1, nx, ny + 1, c);
+    px = nx; py = ny;
+  }
+}
+
+static void drawGame()
+{
+  char buf[40];
+
+  // Score bar
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TH.menu_hdr, TH.bg);
+  spr.drawString("ZUMBIDO DX", 4, 2, FONT_SMALL);
+  spr.setTextDatum(TR_DATUM);
+  spr.setTextColor(TH.text_muted, TH.bg);
+  snprintf(buf, sizeof(buf), "REC %05lu", (unsigned long)game.best);
+  spr.drawString(buf, 230, 2, FONT_SMALL);
+  spr.setTextColor(TH.freq_text, TH.bg);
+  snprintf(buf, sizeof(buf), "%05lu", (unsigned long)game.score);
+  spr.drawString(buf, 316, 2, FONT_SMALL);
+
+  // Ground: a moving radio dial
+  spr.drawLine(0, GAME_GROUND_Y, 319, GAME_GROUND_Y, TH.scale_line);
+  for(int i = 0 ; i < 34 ; i++)
+  {
+    int x = i * 10 - ((int)game.dial % 10);
+    bool major = ((i * 10 + (int)game.dial - ((int)game.dial % 10)) % 50) == 0;
+    spr.drawLine(x, GAME_GROUND_Y + 1, x, GAME_GROUND_Y + (major ? 7 : 3), TH.scale_line);
+  }
+  spr.setTextDatum(BL_DATUM);
+  spr.setTextColor(TH.scale_text, TH.bg);
+  snprintf(buf, sizeof(buf), "%.3f MHz", 3.5f + game.distance / 20000.0f);
+  spr.drawString(buf, 4, 169, FONT_SMALL);
+
+  // Obstacles
+  bool light = (game.frames / 10) & 1;
+  for(auto &o : game.obs)
+  {
+    if(!o.active) continue;
+    if(o.type == OBS_QRM) drawQrm((int)o.x, o.y, o.w, o.h, game.frames);
+    else if(o.type == OBS_TWIN)
+    {
+      drawMast((int)o.x, o.y, 12, light);
+      drawMast((int)o.x + 18, o.y + 6, 12, !light);
+    }
+    else drawMast((int)o.x, o.y, o.w, light);
+  }
+
+  // Bee
+  bool flap = !gameOnGround() || ((game.frames / 2) & 1);
+  drawBee(GAME_BEE_X, (int)game.beeY, flap, game.over);
+
+  // Messages
+  spr.setTextDatum(MC_DATUM);
+  if(!game.started)
+  {
+    spr.setTextColor(TH.freq_text, TH.bg);
+    spr.drawString("ZUMBIDO DX", 190, 52, FONT_LARGE);
+    spr.setTextColor(TH.text, TH.bg);
+    spr.drawString("Pule as torres, fuja do QRM!", 190, 86, FONT_SMALL);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString("Clique ou gire: pular | segurar: sair", 190, 104, FONT_SMALL);
+  }
+  else if(game.over)
+  {
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString(game.record ? "NOVO RECORDE!" : "FIM DE JOGO", 190, 60, FONT_SMALL);
+    spr.setTextColor(TH.freq_text, TH.bg);
+    snprintf(buf, sizeof(buf), "%lu pontos", (unsigned long)game.score);
+    spr.drawString(buf, 190, 80, FONT_SMALL);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString("Clique: jogar de novo | segurar: sair", 190, 100, FONT_SMALL);
+  }
+}
+
+//
 // Public interface
 //
 
@@ -1661,7 +1989,7 @@ void onlineInit()
 bool onlineIsScreen(uint16_t cmd)
 {
   return cmd == CMD_DXCLUSTER || cmd == CMD_APRS || cmd == CMD_WEATHER ||
-         cmd == CMD_ONAIR || cmd == CMD_PROPAG;
+         cmd == CMD_ONAIR || cmd == CMD_PROPAG || cmd == CMD_GAME;
 }
 
 void onlineOpen(uint16_t cmd)
@@ -1670,6 +1998,12 @@ void onlineOpen(uint16_t cmd)
   if(cmd == CMD_DXCLUSTER) dxLink.lastUse = millis();
   if(cmd == CMD_APRS) aprsLink.lastUse = millis();
   if(cmd == CMD_ONAIR && onAir && onAirTmp) onAirBuild();
+  if(cmd == CMD_GAME)
+  {
+    gameLoadBest();
+    game.started = game.running = game.over = false;
+    game.lastFrame = millis();
+  }
 }
 
 bool onlineTick()
@@ -1685,6 +2019,17 @@ bool onlineTick()
     wx.valid = false;
     wx.lastTry = 0;
     redraw = true;
+  }
+
+  // Game frames
+  if(currentCmd == CMD_GAME)
+  {
+    if(millis() - game.lastFrame >= GAME_FRAME_MS)
+    {
+      gameStep();
+      return true;
+    }
+    return redraw;
   }
 
   if(!dxSpots || !aprsStations) return redraw;
@@ -1747,6 +2092,7 @@ void drawOnline(uint16_t cmd)
     case CMD_WEATHER:   drawWeather(); break;
     case CMD_ONAIR:     drawOnAir(); break;
     case CMD_PROPAG:    drawPropagation(); break;
+    case CMD_GAME:      drawGame(); break;
   }
   // Status messages (tuning, weather updates) on top
   if(statusLines[0][0])
@@ -1767,6 +2113,11 @@ void onlineRotate(uint16_t cmd, int16_t enc)
   if(cmd == CMD_DXCLUSTER) listScroll(dxSel, dxTop, dxCount, enc);
   else if(cmd == CMD_APRS) listScroll(aprsSel, aprsTop, aprsCount, enc);
   else if(cmd == CMD_ONAIR && onAirCount) listScroll(onAirSel, onAirTop, onAirCount + 1, enc);
+  else if(cmd == CMD_GAME && enc)
+  {
+    if(game.running) gameJump();
+    else gameReset();
+  }
 }
 
 // Click: action (tune / refresh); short press (hold ~0.5 s): leave the screen
@@ -1793,6 +2144,10 @@ bool onlineClick(uint16_t cmd, bool shortPress)
       break;
     case CMD_PROPAG:
       solarFetch();
+      break;
+    case CMD_GAME:
+      if(game.running) gameJump();
+      else gameReset();
       break;
     case CMD_ONAIR:
       if(!onAirCount) onAirBuild();
