@@ -19,6 +19,7 @@ Todos ficam no **menu principal**, antes de *Settings*. Com exceção do jogo, p
 | **DX Cluster** | Cliente telnet de DX Cluster. Ao abrir, pede os últimos 30 spots e continua recebendo os novos. Mostra só o que o rádio sintoniza (até 30 MHz). Clicar num spot sintoniza na frequência e no modo provável (CW/SSB → LSB abaixo de 10 MHz e USB acima, digitais → USB, radiodifusão → AM). |
 | **APRS** | Cliente APRS-IS somente leitura (`pass -1`, não precisa de passcode), com filtro por raio em volta da sua localização. Mostra indicativo, símbolo, distância, rumo e tempo desde o último pacote. Decodifica posições normais, comprimidas, Mic-E, objetos e itens. |
 | **Weather** | Condições atuais e previsão de 3 dias da [Open-Meteo](https://open-meteo.com/) (não precisa de chave de API). Atualiza a cada 10 min. |
+| **Satellites** | Próximas passagens dos satélites escolhidos (padrão: ISS e SO-50) sobre a sua localização, calculadas no rádio com o modelo SGP4 e elementos orbitais (TLE) da [CelesTrak](https://celestrak.org/), atualizados uma vez por dia. Mostra horário local, elevação máxima e duração. Durante a passagem, mostra azimute e elevação ao vivo. **Avisa** alguns minutos antes de cada passagem, em qualquer tela. O SI4732 não recebe VHF/UHF: o alerta serve para ouvir num rádio de 2 m/70 cm. |
 | **Zumbido** | Joguinho **Zumbido DX**: a abelha nervosa corre sobre o dial e pula torres de antena (e, mais adiante, desvia de raios de QRM). Clique ou gire para pular. O recorde fica salvo no rádio. Funciona sem Wi-Fi, e o rádio continua tocando enquanto você joga. |
 
 ### Controles nas telas novas
@@ -35,6 +36,7 @@ Todos ficam no **menu principal**, antes de *Settings*. Com exceção do jogo, p
 | Latitude / Longitude | Graus decimais, negativo para Sul/Oeste. Usado pelo tempo, APRS, On Air e HF Prop |
 | DX Cluster host/porta | Padrão `dxc.ve7cc.net:23`. Se o cluster recusar o login, tente `telnet.reversebeacon.net:7000` |
 | APRS-IS servidor/porta/raio | Padrão `rotate.aprs2.net:14580`, 50 km |
+| Satellites | Números NORAD separados por vírgula (até 10), minutos de antecedência do alerta (0 desliga) e elevação mínima |
 | Stay Connected | Mantém o DX Cluster/APRS coletando com a tela fechada. Sem essa opção, a conexão cai 2 minutos depois de sair da tela, para reduzir o ruído do Wi-Fi em AM/OC |
 
 ### EiBi
@@ -74,7 +76,8 @@ As versões da plataforma e das bibliotecas estão em `ats-mini/sketch.yaml`. Ne
 
 | Arquivo | Alteração |
 |---|---|
-| `ats-mini/Online.cpp`, `Online.h` | Novo: On Air, HF Prop, DX Cluster, APRS-IS, Weather e o jogo Zumbido DX |
+| `ats-mini/Online.cpp`, `Online.h` | Novo: On Air, HF Prop, DX Cluster, APRS-IS, Weather, Satellites e o jogo Zumbido DX |
+| `ats-mini/src/sgp4/` | Biblioteca SGP4 de Hopperpop (MIT), incluída sem alterações |
 | `ats-mini/PageOnline.h` | Novo: página web **Online** |
 | `ats-mini/EIBI.cpp`, `EIBI.h` | Idioma e área-alvo nas entradas, `eibiForEachNow()` |
 | `ats-mini/Menu.cpp`, `Menu.h` | Novos itens do menu e comandos |
@@ -96,6 +99,7 @@ As versões da plataforma e das bibliotecas estão em `ats-mini/sketch.yaml`. Ne
 - Previsão do tempo: [Open-Meteo](https://open-meteo.com/)
 - Dados solares e condições de banda: [hamqsl.com](https://www.hamqsl.com/) (N0NBH)
 - APRS: [APRS-IS](https://www.aprs2.net/)
+- Elementos orbitais (TLE): [CelesTrak](https://celestrak.org/), cálculo com a biblioteca [Sgp4-Library](https://github.com/Hopperpop/Sgp4-Library) (MIT)
 - DX Cluster: o nó configurado (padrão VE7CC)
 
 Respeite os termos de uso de cada serviço.
@@ -125,6 +129,7 @@ Fork of ATS Mini v2.50 for the ESP32-S3 + SI4732 pocket receiver that adds Wi-Fi
 - **DX Cluster**: telnet client with spot history; click a spot to tune with a sensible mode.
 - **APRS**: read-only APRS-IS client with a range filter (uncompressed, compressed, Mic-E, objects, items).
 - **Weather**: Open-Meteo current conditions and 3-day forecast.
+- **Satellites**: upcoming passes (SGP4 with CelesTrak TLEs) over your location, live az/el during a pass and an alert before each pass on any screen.
 - **Zumbido**: *Zumbido DX*, an original endless-runner mini game (the angry radio bee jumps antenna masts and dodges QRM). Works offline; the high score is saved.
 
 Configure callsign, location and servers on the new **Online** web page. Reload the EiBi schedule after installing (the local file now stores language and target area). Build and flashing work exactly like upstream; *Settings → Update FW* installs the official upstream release, which removes these features. MIT licensed, like the original project.

@@ -32,6 +32,7 @@
 #define CMD_ONAIR      0x4000 // Full screen: stations on the air now
 #define CMD_PROPAG     0x4100 // Full screen: HF propagation
 #define CMD_GAME       0x4200 // Full screen: Zumbido DX game
+#define CMD_SATS       0x4300 // Full screen: satellite passes
 #define CMD_SETTINGS   0x2000 //-SETTINGS MODE starts here
 #define CMD_BRT        0x2100 // |
 #define CMD_CAL        0x2200 // |

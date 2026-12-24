@@ -22,6 +22,10 @@ static const char pageOnline[] PROGMEM = R"HTML(<H1>{{title}}</H1>
     <TR><TD CLASS="LABEL">Port</TD><TD><INPUT TYPE="NUMBER" NAME="aprsport" MIN="1" MAX="65535" VALUE="{{aprsport}}" REQUIRED></TD></TR>
     <TR><TD CLASS="LABEL">Range</TD><TD><INPUT TYPE="NUMBER" NAME="aprsrange" MIN="1" MAX="1000" VALUE="{{aprsrange}}" REQUIRED><BR><SMALL>Kilometers around your location</SMALL></TD></TR>
     <TR><TD CLASS="LABEL">Stay Connected</TD><TD><INPUT TYPE="CHECKBOX" NAME="aprsbg" VALUE="on" {{aprsbg}}><BR><SMALL>Keep collecting stations while the APRS screen is closed</SMALL></TD></TR>
+    <TR><TH COLSPAN="2" CLASS="HEADING">Satellites</TH></TR>
+    <TR><TD CLASS="LABEL">NORAD IDs</TD><TD><INPUT TYPE="TEXT" NAME="satids" VALUE="{{satids}}" PLACEHOLDER="{{satids_default}}"><BR><SMALL>Up to 10 catalog numbers separated by commas (25544 = ISS, 27607 = SO-50). Orbital elements come from CelesTrak once a day.</SMALL></TD></TR>
+    <TR><TD CLASS="LABEL">Alert</TD><TD><INPUT TYPE="NUMBER" NAME="satalert" MIN="0" MAX="60" VALUE="{{satalert}}" REQUIRED> minutes before a pass<BR><SMALL>0 turns alerts off. Alerts need the radio on Wi-Fi and the clock set.</SMALL></TD></TR>
+    <TR><TD CLASS="LABEL">Minimum Elevation</TD><TD><INPUT TYPE="NUMBER" NAME="satminel" MIN="0" MAX="60" VALUE="{{satminel}}" REQUIRED> degrees</TD></TR>
     <TR><TH COLSPAN="2" CLASS="HEADING">Weather</TH></TR>
     <TR><TD CLASS="LABEL">Source</TD><TD>Open-Meteo forecast for the location above (no API key needed)</TD></TR>
     <TR><TH COLSPAN="2" CLASS="HEADING"><INPUT TYPE="SUBMIT" VALUE="Save"></TH></TR>

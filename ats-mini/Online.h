@@ -15,6 +15,7 @@
 #define ONLINE_APRS_HOST  "rotate.aprs2.net"
 #define ONLINE_APRS_PORT  14580
 #define ONLINE_APRS_RANGE 50
+#define ONLINE_SAT_IDS    "25544,27607"
 
 void onlineInit();
 // Ask the main loop to reload settings (safe to call from the web task)

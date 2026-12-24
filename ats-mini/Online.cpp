@@ -6,6 +6,8 @@
 #include "Storage.h"
 #include "Online.h"
 #include "EIBI.h"
+#include "src/sgp4/Sgp4.h"
+#include <LittleFS.h>
 
 #include <atomic>
 #include <math.h>
@@ -45,6 +47,9 @@ struct OnlineConfig
   uint16_t aprsPort = ONLINE_APRS_PORT;
   uint16_t aprsRange = ONLINE_APRS_RANGE;
   bool   aprsBackground = false;
+  String satIds;
+  uint16_t satAlert = 5;   // Minutes before AOS, 0 = off
+  uint8_t satMinEl = 10;   // Degrees
 };
 
 static OnlineConfig cfg;
@@ -66,6 +71,9 @@ static void onlineLoadConfig()
   cfg.aprsPort       = p.getUShort("aprsport", ONLINE_APRS_PORT);
   cfg.aprsRange      = p.getUShort("aprsrange", ONLINE_APRS_RANGE);
   cfg.aprsBackground = p.getBool("aprsbg", false);
+  cfg.satIds         = p.getString("satids", ONLINE_SAT_IDS);
+  cfg.satAlert       = p.getUShort("satalert", 5);
+  cfg.satMinEl       = p.getUChar("satminel", 10);
   p.end();
   cfg.callsign.toUpperCase();
 }
@@ -1974,6 +1982,353 @@ static void drawGame()
 }
 
 //
+// Satellite passes (SGP4 with CelesTrak TLEs)
+//
+
+#define SAT_MAX           10
+#define SAT_PASSES        24
+#define SAT_PER_SAT        3
+#define SAT_TLE_PATH      "/tle.txt"
+#define SAT_TLE_MAX_AGE   (24UL * 3600UL)        // seconds
+#define SAT_RECOMPUTE     (30UL * 60UL * 1000UL) // ms
+#define SAT_HORIZON_DAYS  1.0
+
+struct SatTle
+{
+  uint32_t norad;
+  char name[25];
+  char line1[72];
+  char line2[72];
+};
+
+struct SatPass
+{
+  uint8_t sat;          // Index into satTle
+  uint32_t aos, tca, los; // Unix time
+  float maxEl;
+  uint16_t azAos, azLos;
+  bool alerted, alertedAos;
+};
+
+static SatTle *satTle = nullptr;
+static int satCount = 0;
+static uint32_t satTleTime = 0;  // Unix time of the last download
+static SatPass *satPasses = nullptr;
+static int satPassCount = 0;
+static uint32_t satComputed = 0;  // millis
+static int satSel = 0, satTop = 0;
+static const char *satError = "";
+static uint32_t satLastTry = 0;
+static uint32_t satLiveTick = 0;
+
+static uint32_t unixNow() { return (uint32_t)time(NULL); }
+static uint32_t jdToUnix(double jd) { return (uint32_t)lround((jd - 2440587.5) * 86400.0); }
+
+// Known FM downlinks (shown as a hint)
+static const char *satDownlink(uint32_t norad)
+{
+  switch(norad)
+  {
+    case 25544: return "voz 145.800 FM";
+    case 27607: return "436.795 FM";
+    default:    return "";
+  }
+}
+
+static void satParseIds(uint32_t *ids, int &count)
+{
+  count = 0;
+  const char *p = cfg.satIds.c_str();
+  while(*p && count < SAT_MAX)
+  {
+    while(*p && !isdigit((unsigned char)*p)) p++;
+    if(!*p) break;
+    uint32_t id = strtoul(p, (char **)&p, 10);
+    if(id) ids[count++] = id;
+  }
+}
+
+static bool satLoadFile()
+{
+  satCount = 0;
+  satTleTime = 0;
+  fs::File f = LittleFS.open(SAT_TLE_PATH, "r");
+  if(!f) return false;
+  String t = f.readStringUntil('\n');
+  satTleTime = strtoul(t.c_str(), nullptr, 10);
+  while(f.available() && satCount < SAT_MAX)
+  {
+    String n = f.readStringUntil('\n');
+    String l1 = f.readStringUntil('\n');
+    String l2 = f.readStringUntil('\n');
+    n.trim(); l1.trim(); l2.trim();
+    if(l1.length() < 69 || l2.length() < 69 || l1[0] != '1' || l2[0] != '2') break;
+    SatTle &s = satTle[satCount++];
+    memset(&s, 0, sizeof(s));
+    strncpy(s.name, n.c_str(), sizeof(s.name) - 1);
+    strncpy(s.line1, l1.c_str(), sizeof(s.line1) - 1);
+    strncpy(s.line2, l2.c_str(), sizeof(s.line2) - 1);
+    s.norad = strtoul(s.line1 + 2, nullptr, 10);
+  }
+  f.close();
+  return satCount > 0;
+}
+
+static bool satDownload()
+{
+  satLastTry = millis();
+  if(!wifiOnline()) { satError = "Sem Wi-Fi"; return false; }
+  if(!clockAvailable()) { satError = "Relogio nao sincronizado"; return false; }
+
+  uint32_t ids[SAT_MAX];
+  int n;
+  satParseIds(ids, n);
+  if(!n) { satError = "Nenhum satelite configurado"; return false; }
+
+  String out = String(unixNow()) + "\n";
+  int got = 0;
+  WiFi.setSleep(false);
+  for(int i = 0 ; i < n ; i++)
+  {
+    char msg[40];
+    snprintf(msg, sizeof(msg), "Baixando TLE %d/%d...", i + 1, n);
+    statusShow("Satelites", msg, 0);
+    drawScreen();
+
+    char url[96];
+    snprintf(url, sizeof(url), "https://celestrak.org/NORAD/elements/gp.php?CATNR=%lu&FORMAT=TLE", (unsigned long)ids[i]);
+    NetworkClientSecure client;
+    client.setCACertBundle(caBundleStart, caBundleEnd - caBundleStart);
+    client.setHandshakeTimeout(10);
+    HTTPClient http;
+    http.setConnectTimeout(8000);
+    http.setTimeout(8000);
+    http.useHTTP10(true);
+    http.setUserAgent(getUserAgent());
+    if(http.begin(client, url))
+    {
+      if(http.GET() == HTTP_CODE_OK)
+      {
+        String body = http.getString();
+        body.replace("\r", "");
+        // Expect three lines: name, line 1, line 2
+        int a = body.indexOf('\n'), b = a >= 0 ? body.indexOf('\n', a + 1) : -1;
+        if(a > 0 && b > a && body.length() >= (unsigned)b + 70 && body[a + 1] == '1' && body[b + 1] == '2')
+        {
+          String name = body.substring(0, a); name.trim();
+          String l1 = body.substring(a + 1, b); l1.trim();
+          String l2 = body.substring(b + 1, b + 70); l2.trim();
+          out += name + "\n" + l1 + "\n" + l2 + "\n";
+          got++;
+        }
+      }
+      http.end();
+    }
+  }
+  WiFi.setSleep(true);
+
+  if(!got)
+  {
+    satError = "Falha ao baixar TLE";
+    statusShow("Satelites", satError);
+    return false;
+  }
+
+  fs::File f = LittleFS.open(SAT_TLE_PATH, "w");
+  if(f) { f.print(out); f.close(); }
+  satLoadFile();
+  satError = "";
+  statusShow("Satelites", got == n ? "TLE atualizados" : "Alguns TLE falharam");
+  return true;
+}
+
+static int cmpPass(const void *a, const void *b)
+{
+  const SatPass *x = (const SatPass *)a, *y = (const SatPass *)b;
+  return x->aos < y->aos ? -1 : x->aos > y->aos;
+}
+
+static void satCompute()
+{
+  satComputed = millis();
+  if(!satCount || !haveLocation() || !clockAvailable()) return;
+
+  // Keep alert flags of passes we already knew about
+  SatPass old[SAT_PASSES];
+  int oldCount = satPassCount;
+  memcpy(old, satPasses, oldCount * sizeof(SatPass));
+
+  satPassCount = 0;
+  uint32_t now = unixNow();
+  double jdEnd = now / 86400.0 + 2440587.5 + SAT_HORIZON_DAYS;
+  Sgp4 *sat = new Sgp4();
+  if(!sat) return;
+  sat->site(cfg.lat, cfg.lon, 0);
+
+  for(int i = 0 ; i < satCount && satPassCount < SAT_PASSES ; i++)
+  {
+    if(!sat->init(satTle[i].name, satTle[i].line1, satTle[i].line2)) continue;
+    // Start a little in the past so a pass in progress is found
+    sat->initpredpoint((unsigned long)(now - 20 * 60), (double)cfg.satMinEl);
+    for(int k = 0 ; k < SAT_PER_SAT && satPassCount < SAT_PASSES ; k++)
+    {
+      passinfo p;
+      if(!sat->nextpass(&p, 20)) break;
+      if(p.jdstart > jdEnd) break;
+      uint32_t los = jdToUnix(p.jdstop);
+      if(los < now) continue;
+      SatPass &sp = satPasses[satPassCount++];
+      memset(&sp, 0, sizeof(sp));
+      sp.sat = i;
+      sp.aos = jdToUnix(p.jdstart);
+      sp.tca = jdToUnix(p.jdmax);
+      sp.los = los;
+      sp.maxEl = p.maxelevation;
+      sp.azAos = (uint16_t)lround(p.azstart);
+      sp.azLos = (uint16_t)lround(p.azstop);
+      for(int o = 0 ; o < oldCount ; o++)
+        if(old[o].sat == i && labs((long)old[o].aos - (long)sp.aos) < 120)
+        {
+          sp.alerted = old[o].alerted;
+          sp.alertedAos = old[o].alertedAos;
+        }
+    }
+    delay(1);
+  }
+  delete sat;
+  qsort(satPasses, satPassCount, sizeof(SatPass), cmpPass);
+}
+
+static void formatUnixLocal(uint32_t t, char *buf, size_t size, bool withDay)
+{
+  time_t lt = (time_t)t + getCurrentUTCOffset() * 15 * 60;
+  struct tm tm;
+  gmtime_r(&lt, &tm);
+  if(withDay) snprintf(buf, size, "%02d/%02d %02d:%02d", tm.tm_mday, tm.tm_mon + 1, tm.tm_hour, tm.tm_min);
+  else snprintf(buf, size, "%02d:%02d", tm.tm_hour, tm.tm_min);
+}
+
+// Alerts work on every screen while the radio has passes computed
+static bool satAlerts()
+{
+  if(!cfg.satAlert || !satPassCount || !clockAvailable()) return false;
+  uint32_t now = unixNow();
+  bool shown = false;
+  for(int i = 0 ; i < satPassCount ; i++)
+  {
+    SatPass &p = satPasses[i];
+    if(now >= p.los) continue;
+    char l1[48], l2[64], t[8];
+    const SatTle &s = satTle[p.sat];
+    if(!p.alerted && p.aos > now && p.aos - now <= cfg.satAlert * 60UL)
+    {
+      p.alerted = true;
+      formatUnixLocal(p.aos, t, sizeof(t), false);
+      snprintf(l1, sizeof(l1), "%s em %lu min", s.name, (unsigned long)((p.aos - now + 59) / 60));
+      snprintf(l2, sizeof(l2), "%s, max %.0f graus %s", t, p.maxEl, satDownlink(s.norad));
+      statusShow(l1, l2, 10000);
+      shown = true;
+    }
+    else if(!p.alertedAos && now >= p.aos)
+    {
+      p.alerted = p.alertedAos = true;
+      snprintf(l1, sizeof(l1), "%s no ar agora!", s.name);
+      snprintf(l2, sizeof(l2), "nasce em %u %s, max %.0f graus", p.azAos, compass(p.azAos), p.maxEl);
+      statusShow(l1, l2, 10000);
+      shown = true;
+    }
+  }
+  return shown;
+}
+
+static void drawSatellites()
+{
+  char title[40], buf[64], t[16];
+  snprintf(title, sizeof(title), "Satelites  %d passagens", satPassCount);
+  if(satTleTime && clockAvailable())
+  {
+    uint32_t age = unixNow() - satTleTime;
+    snprintf(buf, sizeof(buf), "TLE ha %luh", (unsigned long)(age / 3600));
+  }
+  else snprintf(buf, sizeof(buf), "%s", *satError ? satError : "sem TLE");
+  drawHeader(title, buf);
+
+  if(!haveLocation())
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString("Configure a localizacao na", 160, 70, FONT_SMALL);
+    spr.drawString("pagina web \"Online\" do radio", 160, 88, FONT_SMALL);
+    return;
+  }
+
+  uint32_t now = clockAvailable() ? unixNow() : 0;
+  listScroll(satSel, satTop, satPassCount, 0);
+  for(int row = 0 ; row < LIST_ROWS && satTop + row < satPassCount ; row++)
+  {
+    const SatPass &p = satPasses[satTop + row];
+    const SatTle &s = satTle[p.sat];
+    bool sel = satTop + row == satSel;
+    bool live = now >= p.aos && now < p.los;
+    int y = LIST_Y + row * ROW_H;
+    drawRowBg(row, sel);
+    uint16_t bg = sel ? TH.menu_hl_bg : TH.bg;
+
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : (live ? TH.rf_icon_conn : TH.text), bg);
+    spr.drawString(fitText(s.name, 120, buf, sizeof(buf)), 2, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.freq_text, bg);
+    if(live) snprintf(t, sizeof(t), "AGORA");
+    else formatUnixLocal(p.aos, t, sizeof(t), (p.aos - now) > 20 * 3600);
+    spr.drawString(t, 128, y, FONT_SMALL);
+
+    spr.setTextDatum(TR_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : (p.maxEl >= 45 ? TH.rf_icon_conn : TH.text), bg);
+    snprintf(buf, sizeof(buf), "%.0f'", p.maxEl);
+    spr.drawString(buf, 268, y, FONT_SMALL);
+
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    snprintf(buf, sizeof(buf), "%lum", (unsigned long)((p.los - p.aos + 30) / 60));
+    spr.drawString(buf, 318, y, FONT_SMALL);
+  }
+
+  if(!satPassCount)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString(*satError ? satError : (satCount ? "Nenhuma passagem nas proximas 24h" : "Clique para baixar os TLE"), 160, 80, FONT_SMALL);
+    drawFooter("Clique: atualizar | segurar: sair");
+    return;
+  }
+
+  // Footer: live position or pass details
+  const SatPass &p = satPasses[satSel];
+  const SatTle &s = satTle[p.sat];
+  char foot[96];
+  if(now >= p.aos && now < p.los)
+  {
+    Sgp4 *sat = new Sgp4();
+    if(sat)
+    {
+      sat->site(cfg.lat, cfg.lon, 0);
+      sat->init(s.name, (char *)s.line1, (char *)s.line2);
+      sat->findsat((unsigned long)now);
+      snprintf(foot, sizeof(foot), "AGORA az %.0f %s el %.0f | %s", sat->satAz, compass((uint16_t)sat->satAz), sat->satEl, satDownlink(s.norad));
+      delete sat;
+    }
+    else foot[0] = '\0';
+  }
+  else
+  {
+    char tl[8];
+    formatUnixLocal(p.los, tl, sizeof(tl), false);
+    snprintf(foot, sizeof(foot), "%s -> %s, termina %s  %s", compass(p.azAos), compass(p.azLos), tl, satDownlink(s.norad));
+  }
+  drawFooter(foot);
+}
+
+//
 // Public interface
 //
 
@@ -1983,13 +2338,16 @@ void onlineInit()
   onAir = (OnAirItem *)ps_calloc(ONAIR_MAX, sizeof(OnAirItem));
   onAirTmp = (OnAirItem *)ps_calloc(ONAIR_COLLECT, sizeof(OnAirItem));
   aprsStations = (AprsStation *)ps_calloc(APRS_MAX_STATIONS, sizeof(AprsStation));
+  satTle = (SatTle *)ps_calloc(SAT_MAX, sizeof(SatTle));
+  satPasses = (SatPass *)ps_calloc(SAT_PASSES, sizeof(SatPass));
   onlineLoadConfig();
+  if(satTle) satLoadFile();
 }
 
 bool onlineIsScreen(uint16_t cmd)
 {
   return cmd == CMD_DXCLUSTER || cmd == CMD_APRS || cmd == CMD_WEATHER ||
-         cmd == CMD_ONAIR || cmd == CMD_PROPAG || cmd == CMD_GAME;
+         cmd == CMD_ONAIR || cmd == CMD_PROPAG || cmd == CMD_GAME || cmd == CMD_SATS;
 }
 
 void onlineOpen(uint16_t cmd)
@@ -1998,6 +2356,7 @@ void onlineOpen(uint16_t cmd)
   if(cmd == CMD_DXCLUSTER) dxLink.lastUse = millis();
   if(cmd == CMD_APRS) aprsLink.lastUse = millis();
   if(cmd == CMD_ONAIR && onAir && onAirTmp) onAirBuild();
+  if(cmd == CMD_SATS && satPasses) { satSel = satTop = 0; satComputed = 0; }
   if(cmd == CMD_GAME)
   {
     gameLoadBest();
@@ -2018,7 +2377,34 @@ bool onlineTick()
     aprsCount = aprsSel = aprsTop = 0;
     wx.valid = false;
     wx.lastTry = 0;
+    satComputed = 0;
     redraw = true;
+  }
+
+  // Satellite passes: keep predictions fresh and fire alerts on any screen
+  if(satTle && satPasses && haveLocation() && clockAvailable() && currentCmd != CMD_GAME)
+  {
+    uint32_t nowMs = millis();
+    bool open = currentCmd == CMD_SATS;
+    bool wanted = open || cfg.satAlert;
+    bool stale = !satCount || (unixNow() - satTleTime) > SAT_TLE_MAX_AGE;
+    // Download TLEs when stale (on the satellite screen, or idle on the main screen)
+    if(wanted && stale && wifiOnline() && (open || currentCmd == CMD_NONE) &&
+       (!satLastTry || nowMs - satLastTry > (open ? 60000UL : 15UL * 60000UL)))
+    {
+      satDownload();
+      satComputed = 0;
+      redraw = true;
+    }
+    if(wanted && satCount && (!satComputed || nowMs - satComputed > SAT_RECOMPUTE))
+    {
+      if(open) { statusShow("Satelites", "Calculando passagens...", 0); drawScreen(); }
+      satCompute();
+      if(open) statusShow("Satelites", "Pronto");
+      redraw = true;
+    }
+    if(satAlerts()) redraw = true;
+    if(open && nowMs - satLiveTick > 2000) { satLiveTick = nowMs; redraw = true; }
   }
 
   // Game frames
@@ -2093,6 +2479,7 @@ void drawOnline(uint16_t cmd)
     case CMD_ONAIR:     drawOnAir(); break;
     case CMD_PROPAG:    drawPropagation(); break;
     case CMD_GAME:      drawGame(); break;
+    case CMD_SATS:      drawSatellites(); break;
   }
   // Status messages (tuning, weather updates) on top
   if(statusLines[0][0])
@@ -2113,6 +2500,7 @@ void onlineRotate(uint16_t cmd, int16_t enc)
   if(cmd == CMD_DXCLUSTER) listScroll(dxSel, dxTop, dxCount, enc);
   else if(cmd == CMD_APRS) listScroll(aprsSel, aprsTop, aprsCount, enc);
   else if(cmd == CMD_ONAIR && onAirCount) listScroll(onAirSel, onAirTop, onAirCount + 1, enc);
+  else if(cmd == CMD_SATS) listScroll(satSel, satTop, satPassCount, enc);
   else if(cmd == CMD_GAME && enc)
   {
     if(game.running) gameJump();
@@ -2148,6 +2536,10 @@ bool onlineClick(uint16_t cmd, bool shortPress)
     case CMD_GAME:
       if(game.running) gameJump();
       else gameReset();
+      break;
+    case CMD_SATS:
+      if(!satCount || (clockAvailable() && unixNow() - satTleTime > 6UL * 3600UL)) satDownload();
+      satComputed = 0; // Recompute on the next tick
       break;
     case CMD_ONAIR:
       if(!onAirCount) onAirBuild();

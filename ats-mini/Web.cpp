@@ -1228,6 +1228,9 @@ static const String webOnlinePage()
   uint16_t aprsPort = p.getUShort("aprsport", ONLINE_APRS_PORT);
   uint16_t aprsRange = p.getUShort("aprsrange", ONLINE_APRS_RANGE);
   bool aprsBg = p.getBool("aprsbg", false);
+  String satIds = p.getString("satids", ONLINE_SAT_IDS);
+  uint16_t satAlert = p.getUShort("satalert", 5);
+  uint8_t satMinEl = p.getUChar("satminel", 10);
   p.end();
 
   return webPage(pageOnline, pageOnlineTitle, {
@@ -1236,7 +1239,9 @@ static const String webOnlinePage()
     {"dxhost", dxHost}, {"dxhost_default", ONLINE_DX_HOST}, {"dxport", String(dxPort)},
     {"dxbg", dxBg ? "CHECKED" : ""},
     {"aprshost", aprsHost}, {"aprshost_default", ONLINE_APRS_HOST}, {"aprsport", String(aprsPort)},
-    {"aprsrange", String(aprsRange)}, {"aprsbg", aprsBg ? "CHECKED" : ""}
+    {"aprsrange", String(aprsRange)}, {"aprsbg", aprsBg ? "CHECKED" : ""},
+    {"satids", satIds}, {"satids_default", ONLINE_SAT_IDS},
+    {"satalert", String(satAlert)}, {"satminel", String(satMinEl)}
   }, {
     {"navigation", [](String &out) { webNavigation(out, "/online"); }}
   });
@@ -1300,6 +1305,16 @@ static void webSetOnline(AsyncWebServerRequest *request)
      !webConfigNumber(request, "aprsrange", aprsRange, 1, 1000))
     return request->send(400, "text/plain", "Invalid port or range.");
 
+  String satIds = request->hasParam("satids", true) ? request->getParam("satids", true)->value() : "";
+  satIds.trim();
+  for(size_t i = 0 ; i < satIds.length() ; i++)
+    if(!isdigit((unsigned char)satIds[i]) && satIds[i] != ',' && satIds[i] != ' ')
+      return request->send(400, "text/plain", "Use only NORAD numbers separated by commas.");
+  int satAlert, satMinEl;
+  if(!webConfigNumber(request, "satalert", satAlert, 0, 60) ||
+     !webConfigNumber(request, "satminel", satMinEl, 0, 60))
+    return request->send(400, "text/plain", "Invalid satellite alert or elevation.");
+
   Preferences p;
   p.begin(ONLINE_PREFS_NS, false, STORAGE_PARTITION);
   p.putString("callsign", callsign);
@@ -1312,6 +1327,9 @@ static void webSetOnline(AsyncWebServerRequest *request)
   p.putUShort("aprsport", aprsPort);
   p.putUShort("aprsrange", aprsRange);
   p.putBool("aprsbg", request->hasParam("aprsbg", true));
+  p.putString("satids", satIds);
+  p.putUShort("satalert", satAlert);
+  p.putUChar("satminel", satMinEl);
   p.end();
 
   onlineRequestReload();
