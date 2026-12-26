@@ -2329,6 +2329,625 @@ static void drawSatellites()
 }
 
 //
+// Spectrum analyzer for the SI4732 bands (visual only, audio muted)
+//
+
+#define SPEC_MAX_POINTS 96
+#define SPEC_HISTORY    22
+#define SPEC_PLOT_Y     19
+#define SPEC_PLOT_H     88
+#define SPEC_WF_Y      122
+#define SPEC_DB_MAX     70     // dBuV at the top of the plot
+
+static const uint32_t specSpansAm[] = {20, 50, 100, 200, 500, 1000, 2000, 5000, 10000, 30000}; // kHz
+static const uint32_t specSpansFm[] = {1000, 2000, 5000, 10000, 20000, 44000};                // kHz
+static const uint32_t specStepsAm[] = {1, 2, 5, 10, 20, 50, 100, 200, 500};                    // kHz
+static const uint32_t specStepsFm[] = {50, 100, 200, 500};                                     // kHz
+
+enum { SPEC_FOCUS_MARKER = 0, SPEC_FOCUS_CENTER, SPEC_FOCUS_SPAN, SPEC_FOCUS_COUNT };
+
+static struct
+{
+  bool active = false;
+  bool savedMute = false;
+  uint8_t focus = SPEC_FOCUS_MARKER;
+  uint32_t center = 0;     // Hz
+  int spanIdx = 3;
+  uint32_t from = 0, step = 0;
+  int points = 0;
+  int marker = 0;
+  uint8_t level[SPEC_MAX_POINTS];
+  uint8_t peak[SPEC_MAX_POINTS];
+  uint8_t *history = nullptr;   // SPEC_HISTORY rows
+  int historyRows = 0;
+  uint32_t sweeps = 0;
+  uint32_t lastSweep = 0;
+  int cursor = 0;          // Next point to measure
+  bool tuning = false;     // Waiting for the chip to settle on spec.target
+  uint16_t target = 0;
+  uint32_t tuneStart = 0;
+  const char *error = "";
+} spec;
+
+static bool specIsFm() { return currentMode == FM; }
+
+static void specLayout(bool resetPeaks)
+{
+  const Band *band = getCurrentBand();
+  bool fm = specIsFm();
+  const uint32_t *spans = fm ? specSpansFm : specSpansAm;
+  int nSpans = fm ? ITEM_COUNT(specSpansFm) : ITEM_COUNT(specSpansAm);
+  spec.spanIdx = constrain(spec.spanIdx, 0, nSpans - 1);
+
+  uint32_t bandSpan = (band->maximumFreq - band->minimumFreq) / 1000;
+  uint32_t span = spans[spec.spanIdx];
+  // Do not exceed the current band
+  while(span > bandSpan && spec.spanIdx > 0) span = spans[--spec.spanIdx];
+  if(span > bandSpan) span = bandSpan;
+
+  const uint32_t *steps = fm ? specStepsFm : specStepsAm;
+  int nSteps = fm ? ITEM_COUNT(specStepsFm) : ITEM_COUNT(specStepsAm);
+  uint32_t stepK = steps[nSteps - 1];
+  for(int i = 0 ; i < nSteps ; i++)
+    if(span / steps[i] + 1 <= SPEC_MAX_POINTS) { stepK = steps[i]; break; }
+
+  spec.step = stepK * 1000;
+  spec.points = min((int)(span / stepK) + 1, SPEC_MAX_POINTS);
+  uint32_t width = (spec.points - 1) * spec.step;
+
+  // Keep the window inside the band, aligned to the step
+  int64_t from = (int64_t)spec.center - width / 2;
+  from = (from / spec.step) * spec.step;
+  if(from < (int64_t)band->minimumFreq) from = ((band->minimumFreq + spec.step - 1) / spec.step) * spec.step;
+  if(from + width > band->maximumFreq) from = ((band->maximumFreq - width) / spec.step) * spec.step;
+  if(from < (int64_t)band->minimumFreq) from = band->minimumFreq;
+  spec.from = (uint32_t)from;
+  spec.center = spec.from + width / 2;
+  spec.marker = constrain(spec.marker, 0, spec.points - 1);
+
+  if(resetPeaks)
+  {
+    memset(spec.level, 0, sizeof(spec.level));
+    memset(spec.peak, 0, sizeof(spec.peak));
+    spec.historyRows = 0;
+    spec.sweeps = 0;
+  }
+  spec.cursor = 0;
+  spec.tuning = false;
+}
+
+static void specOpen()
+{
+  spec.error = "";
+  spec.focus = SPEC_FOCUS_MARKER;
+  if(currentMode == LSB || currentMode == USB)
+  {
+    spec.error = "Use AM ou FM: em SSB o chip nao mede sinal";
+    spec.active = false;
+    return;
+  }
+  if(!spec.history) spec.history = (uint8_t *)ps_calloc(SPEC_HISTORY * SPEC_MAX_POINTS, 1);
+  spec.center = currentFrequency;
+  specLayout(true);
+  spec.marker = spec.points / 2;
+  spec.savedMute = muteOn(MUTE_MAIN);
+  muteOn(MUTE_MAIN, true);
+  spec.active = true;
+  spec.lastSweep = 0;
+}
+
+static void specClose()
+{
+  if(!spec.active) return;
+  spec.active = false;
+  // Back to the frequency the receiver was on
+  rx.setFrequency(freqFromHz(currentFrequency, currentMode));
+  muteOn(MUTE_MAIN, spec.savedMute);
+}
+
+#define SPEC_TUNE_TIMEOUT 300
+
+// Non-blocking measurement: one point is tuned per pass and read on a later
+// pass, so the main loop keeps handling the button and the encoder normally.
+// (scanSweep() swallows button presses, which made the screen impossible to leave.)
+static bool specStep()
+{
+  uint32_t now = millis();
+  if(spec.cursor >= spec.points) spec.cursor = 0;
+
+  if(!spec.tuning)
+  {
+    uint32_t f = spec.from + spec.cursor * spec.step;
+    spec.target = freqFromHz(f, currentMode);
+    rx.setFrequency(spec.target);
+    spec.tuneStart = now;
+    spec.tuning = true;
+    return false;
+  }
+
+  bool done = rx.pollTuneStatus();
+  if(!done && now - spec.tuneStart < SPEC_TUNE_TIMEOUT) return false;
+  spec.tuning = false;
+
+  if(done && rx.getCurrentFrequency() == spec.target)
+  {
+    rx.getCurrentReceivedSignalQuality();
+    uint8_t rssi = rx.getCurrentRSSI();
+    spec.level[spec.cursor] = rssi;
+    if(rssi > spec.peak[spec.cursor]) spec.peak[spec.cursor] = rssi;
+  }
+
+  spec.cursor++;
+  if(spec.cursor < spec.points) return (spec.cursor % 4) == 0; // Redraw every few points
+
+  // Sweep complete
+  spec.cursor = 0;
+  spec.sweeps++;
+  if(spec.history)
+  {
+    // Scroll the waterfall down by one row
+    memmove(spec.history + SPEC_MAX_POINTS, spec.history, (SPEC_HISTORY - 1) * SPEC_MAX_POINTS);
+    memcpy(spec.history, spec.level, SPEC_MAX_POINTS);
+    if(spec.historyRows < SPEC_HISTORY) spec.historyRows++;
+  }
+  return true;
+}
+
+static uint16_t heatColor(uint8_t v)
+{
+  // Dark blue -> green -> yellow -> red
+  int x = constrain((int)v * 255 / SPEC_DB_MAX, 0, 255);
+  uint8_t r, g, b;
+  if(x < 85)       { r = 0;            g = x * 3;          b = 80 + x; }
+  else if(x < 170) { r = (x - 85) * 3; g = 255;            b = 165 - (x - 85) * 2; }
+  else             { r = 255;          g = 255 - (x - 170) * 3; b = 0; }
+  return ((r & 0xF8) << 8) | ((g & 0xFC) << 3) | (b >> 3);
+}
+
+static void specFormatFreq(uint32_t hz, char *buf, size_t size)
+{
+  if(specIsFm()) snprintf(buf, size, "%.2f", hz / 1e6);
+  else if(hz >= 10000000) snprintf(buf, size, "%.3f", hz / 1e6);
+  else snprintf(buf, size, "%lu", (unsigned long)(hz / 1000));
+}
+
+static void drawSpectrum()
+{
+  char buf[64], a[16], b[16];
+  if(!spec.active)
+  {
+    drawHeader("Espectro", "");
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_warn, TH.bg);
+    spr.drawString(spec.error, 160, 80, FONT_SMALL);
+    drawFooter("Segurar: sair");
+    return;
+  }
+
+  uint32_t to = spec.from + (spec.points - 1) * spec.step;
+  specFormatFreq(spec.from, a, sizeof(a));
+  specFormatFreq(to, b, sizeof(b));
+  snprintf(buf, sizeof(buf), "Espectro %s-%s %s", a, b, specIsFm() ? "MHz" : (to >= 10000000 ? "MHz" : "kHz"));
+  char st[24];
+  snprintf(st, sizeof(st), "%s #%lu", spec.sweeps ? "" : "varrendo...", (unsigned long)spec.sweeps);
+  drawHeader(buf, st);
+
+  // Grid
+  int x0 = 2, w = 316;
+  for(int db = 0 ; db <= SPEC_DB_MAX ; db += 20)
+  {
+    int y = SPEC_PLOT_Y + SPEC_PLOT_H - db * SPEC_PLOT_H / SPEC_DB_MAX;
+    for(int x = x0 ; x < x0 + w ; x += 4) spr.drawPixel(x, y, TH.scan_grid);
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    snprintf(buf, sizeof(buf), "%d", db);
+    if(db) spr.drawString(buf, x0, y + 1, FONT_SMALL);
+  }
+
+  auto px = [&](int i) { return x0 + (spec.points > 1 ? i * (w - 1) / (spec.points - 1) : w / 2); };
+  auto py = [&](uint8_t v) { return SPEC_PLOT_Y + SPEC_PLOT_H - min((int)v, SPEC_DB_MAX) * SPEC_PLOT_H / SPEC_DB_MAX; };
+
+  // Peak hold (dim) and live trace
+  for(int i = 1 ; i < spec.points ; i++)
+    spr.drawLine(px(i - 1), py(spec.peak[i - 1]), px(i), py(spec.peak[i]), TH.text_muted);
+  for(int i = 0 ; i < spec.points ; i++)
+  {
+    int x = px(i), y = py(spec.level[i]);
+    spr.drawLine(x, SPEC_PLOT_Y + SPEC_PLOT_H, x, y, TH.scan_rssi);
+    if(i) spr.drawLine(px(i - 1), py(spec.level[i - 1]), x, y, TH.freq_text);
+  }
+
+  // Sweep position
+  if(spec.cursor > 0 && spec.cursor < spec.points)
+    spr.drawLine(px(spec.cursor), SPEC_PLOT_Y + SPEC_PLOT_H - 4, px(spec.cursor), SPEC_PLOT_Y + SPEC_PLOT_H, TH.text);
+
+  // Marker
+  int mx = px(spec.marker);
+  spr.drawLine(mx, SPEC_PLOT_Y, mx, SPEC_PLOT_Y + SPEC_PLOT_H, TH.scale_pointer);
+
+  // Waterfall
+  if(spec.history)
+  {
+    int colW = max(1, w / spec.points);
+    for(int r = 0 ; r < spec.historyRows ; r++)
+      for(int i = 0 ; i < spec.points ; i++)
+        spr.fillRect(px(i) - colW / 2, SPEC_WF_Y + r, colW + 1, 1, heatColor(spec.history[r * SPEC_MAX_POINTS + i]));
+  }
+
+  // Marker readout
+  uint32_t mf = spec.from + spec.marker * spec.step;
+  specFormatFreq(mf, a, sizeof(a));
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TH.freq_text, TH.bg);
+  snprintf(buf, sizeof(buf), "%s %s  %u dBuV  (max %u)", a, specIsFm() || mf >= 10000000 ? "MHz" : "kHz",
+           spec.level[spec.marker], spec.peak[spec.marker]);
+  spr.drawString(buf, 2, SPEC_PLOT_Y + SPEC_PLOT_H + 1, FONT_SMALL);
+
+  static const char *focusName[] = {"Girar: marcador", "Girar: centro", "Girar: largura"};
+  snprintf(buf, sizeof(buf), "%s | clique: trocar | segurar: sair", focusName[spec.focus]);
+  drawFooter(buf);
+}
+
+static void specRotate(int16_t enc)
+{
+  if(!spec.active || !enc) return;
+  switch(spec.focus)
+  {
+    case SPEC_FOCUS_MARKER:
+      spec.marker = constrain(spec.marker + enc, 0, spec.points - 1);
+      break;
+    case SPEC_FOCUS_CENTER:
+    {
+      int64_t c = (int64_t)spec.center + (int64_t)enc * (spec.points - 1) * spec.step / 4;
+      spec.center = c < 0 ? 0 : (uint32_t)c;
+      specLayout(true);
+      break;
+    }
+    case SPEC_FOCUS_SPAN:
+      spec.spanIdx += enc > 0 ? 1 : -1;
+      specLayout(true);
+      spec.marker = spec.points / 2;
+      break;
+  }
+}
+
+//
+// 2.4 GHz analyzer: Wi-Fi networks (scan) and Bluetooth LE devices
+//
+
+#include <BLEDevice.h>
+#include <BLEScan.h>
+#include <esp_bt.h>
+
+#define RF24_MAX_AP   40
+#define RF24_MAX_BLE  40
+#define RF24_PLOT_Y   19
+#define RF24_PLOT_H   86
+
+struct Rf24Ap
+{
+  char ssid[33];
+  int8_t rssi;
+  uint8_t channel;
+  bool open;
+};
+
+struct Rf24Ble
+{
+  char addr[18];
+  char name[20];
+  int8_t rssi;
+};
+
+static struct
+{
+  bool active = false;
+  bool startedWifi = false;   // We turned Wi-Fi on for the scan
+  bool bleView = false;
+  bool bleStarted = false;
+  bool scanning = false;
+  uint32_t lastScan = 0;
+  int apCount = 0;
+  int sel = 0, top = 0;
+  uint32_t scans = 0;
+  Rf24Ap *ap = nullptr;
+  Rf24Ble *ble = nullptr;
+  volatile int bleCount = 0;
+  volatile bool bleBusy = false;
+  uint32_t bleLast = 0;
+  const char *bleError = "";
+} rf24;
+
+static portMUX_TYPE rf24Mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int rf24ChannelMHz(int ch) { return ch == 14 ? 2484 : 2407 + ch * 5; }
+
+static int cmpAp(const void *a, const void *b)
+{
+  return ((const Rf24Ap *)b)->rssi - ((const Rf24Ap *)a)->rssi;
+}
+
+static void rf24CollectWifi(int n)
+{
+  int count = 0;
+  for(int i = 0 ; i < n && count < RF24_MAX_AP ; i++)
+  {
+    Rf24Ap &a = rf24.ap[count++];
+    String s = WiFi.SSID(i);
+    strncpy(a.ssid, s.length() ? s.c_str() : "(oculta)", sizeof(a.ssid) - 1);
+    a.ssid[sizeof(a.ssid) - 1] = '\0';
+    a.rssi = WiFi.RSSI(i);
+    a.channel = WiFi.channel(i);
+    a.open = WiFi.encryptionType(i) == WIFI_AUTH_OPEN;
+  }
+  qsort(rf24.ap, count, sizeof(Rf24Ap), cmpAp);
+  rf24.apCount = count;
+  WiFi.scanDelete();
+}
+
+static void rf24BleDone(BLEScanResults results)
+{
+  int n = results.getCount();
+  portENTER_CRITICAL(&rf24Mux);
+  int count = 0;
+  for(int i = 0 ; i < n && count < RF24_MAX_BLE ; i++)
+  {
+    BLEAdvertisedDevice d = results.getDevice(i);
+    Rf24Ble &e = rf24.ble[count++];
+    strncpy(e.addr, d.getAddress().toString().c_str(), sizeof(e.addr) - 1);
+    e.addr[sizeof(e.addr) - 1] = '\0';
+    String name = d.haveName() ? String(d.getName().c_str()) : String("");
+    strncpy(e.name, name.c_str(), sizeof(e.name) - 1);
+    e.name[sizeof(e.name) - 1] = '\0';
+    e.rssi = d.getRSSI();
+  }
+  // Strongest first (simple insertion sort, small list)
+  for(int i = 1 ; i < count ; i++)
+    for(int j = i ; j > 0 && rf24.ble[j].rssi > rf24.ble[j - 1].rssi ; j--)
+    {
+      Rf24Ble t = rf24.ble[j]; rf24.ble[j] = rf24.ble[j - 1]; rf24.ble[j - 1] = t;
+    }
+  rf24.bleCount = count;
+  portEXIT_CRITICAL(&rf24Mux);
+  rf24.bleBusy = false;
+  BLEDevice::getScan()->clearResults();
+}
+
+static bool rf24BleStart()
+{
+  if(bleModeIdx != BLE_OFF) { rf24.bleError = "Desligue o Bluetooth em Settings"; return false; }
+  if(!BLEDevice::getInitialized()) BLEDevice::init("ATS-Mini");
+  if(!BLEDevice::getInitialized()) { rf24.bleError = "Falha ao iniciar BLE"; return false; }
+  esp_bt_controller_status_t st = esp_bt_controller_get_status();
+  if(st == ESP_BT_CONTROLLER_STATUS_INITED && esp_bt_controller_enable(ESP_BT_MODE_BLE) != ESP_OK)
+  {
+    rf24.bleError = "Falha ao ligar BLE";
+    return false;
+  }
+  rf24.bleStarted = true;
+  rf24.bleError = "";
+  return true;
+}
+
+static void rf24BleScan()
+{
+  if(rf24.bleBusy || (!rf24.bleStarted && !rf24BleStart())) return;
+  BLEScan *scan = BLEDevice::getScan();
+  scan->setActiveScan(true);
+  scan->setInterval(100);
+  scan->setWindow(90);
+  rf24.bleBusy = true;
+  rf24.bleLast = millis();
+  if(!scan->start(4, rf24BleDone, false)) rf24.bleBusy = false;
+}
+
+static void rf24Open()
+{
+  if(!rf24.ap) rf24.ap = (Rf24Ap *)ps_calloc(RF24_MAX_AP, sizeof(Rf24Ap));
+  if(!rf24.ble) rf24.ble = (Rf24Ble *)ps_calloc(RF24_MAX_BLE, sizeof(Rf24Ble));
+  rf24.sel = rf24.top = 0;
+  rf24.startedWifi = false;
+  if(WiFi.getMode() == WIFI_MODE_NULL)
+  {
+    WiFi.mode(WIFI_STA);
+    rf24.startedWifi = true;
+  }
+  rf24.active = true;
+  rf24.scanning = false;
+  rf24.lastScan = 0;
+}
+
+static void rf24Close()
+{
+  if(!rf24.active) return;
+  rf24.active = false;
+  WiFi.scanDelete();
+  if(rf24.bleStarted)
+  {
+    BLEDevice::getScan()->stop();
+    // Leave the controller off like the firmware does when Bluetooth is Off
+    if(bleModeIdx == BLE_OFF && esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED)
+      esp_bt_controller_disable();
+    rf24.bleStarted = false;
+    rf24.bleBusy = false;
+  }
+  if(rf24.startedWifi) WiFi.mode(WIFI_MODE_NULL);
+}
+
+static bool rf24Tick()
+{
+  uint32_t now = millis();
+  bool redraw = false;
+  if(!rf24.bleView)
+  {
+    if(rf24.scanning)
+    {
+      int n = WiFi.scanComplete();
+      if(n >= 0) { rf24CollectWifi(n); rf24.scanning = false; rf24.scans++; redraw = true; }
+      else if(n == WIFI_SCAN_FAILED) { rf24.scanning = false; redraw = true; }
+    }
+    else if(!rf24.lastScan || now - rf24.lastScan > 2500)
+    {
+      rf24.lastScan = now;
+      if(WiFi.scanNetworks(true, true, false, 120) == WIFI_SCAN_RUNNING) rf24.scanning = true;
+    }
+  }
+  else
+  {
+    static int lastBle = -1;
+    if(!rf24.bleBusy && (!rf24.bleLast || now - rf24.bleLast > 5000)) { rf24BleScan(); redraw = true; }
+    if(rf24.bleCount != lastBle) { lastBle = rf24.bleCount; redraw = true; }
+    static uint32_t lastRedraw = 0;
+    if(now - lastRedraw > 1000) { lastRedraw = now; redraw = true; }
+  }
+  return redraw;
+}
+
+// Least crowded of channels 1, 6 and 11 (sum of power from overlapping networks)
+static int rf24BestChannel()
+{
+  static const int chans[] = {1, 6, 11};
+  int best = 1;
+  float bestPow = 1e30f;
+  for(int c : chans)
+  {
+    float p = 0;
+    for(int i = 0 ; i < rf24.apCount ; i++)
+    {
+      int d = abs((int)rf24.ap[i].channel - c);
+      if(d < 5) p += powf(10.0f, rf24.ap[i].rssi / 10.0f) * (5 - d) / 5.0f;
+    }
+    if(p < bestPow) { bestPow = p; best = c; }
+  }
+  return best;
+}
+
+static void drawRf24Wifi()
+{
+  char buf[64];
+  snprintf(buf, sizeof(buf), "2.4 GHz Wi-Fi  %d redes", rf24.apCount);
+  char st[32];
+  if(rf24.apCount) snprintf(st, sizeof(st), "melhor canal: %d", rf24BestChannel());
+  else snprintf(st, sizeof(st), "%s", rf24.scanning ? "procurando..." : "");
+  drawHeader(buf, st);
+
+  // Frequency axis 2400..2490 MHz
+  int x0 = 2, w = 316;
+  auto fx = [&](float mhz) { return x0 + (int)((mhz - 2400.0f) * w / 90.0f); };
+  auto ry = [&](int rssi) { return RF24_PLOT_Y + RF24_PLOT_H - constrain(rssi + 100, 0, 70) * RF24_PLOT_H / 70; };
+  int base = RF24_PLOT_Y + RF24_PLOT_H;
+
+  for(int db = -90 ; db <= -30 ; db += 20)
+  {
+    int y = ry(db);
+    for(int x = x0 ; x < x0 + w ; x += 4) spr.drawPixel(x, y, TH.scan_grid);
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    snprintf(buf, sizeof(buf), "%d", db);
+    spr.drawString(buf, x0, y + 1, FONT_SMALL);
+  }
+  spr.drawLine(x0, base, x0 + w, base, TH.scale_line);
+  spr.setTextDatum(TC_DATUM);
+  for(int ch = 1 ; ch <= 13 ; ch++)
+  {
+    int x = fx(rf24ChannelMHz(ch));
+    spr.drawLine(x, base, x, base + 3, TH.scale_line);
+    spr.setTextColor(ch == 1 || ch == 6 || ch == 11 ? TH.text : TH.text_muted, TH.bg);
+    snprintf(buf, sizeof(buf), "%d", ch);
+    spr.drawString(buf, x, base + 3, FONT_SMALL);
+  }
+
+  // One 20 MHz "hump" per network, strongest drawn last
+  static const uint16_t palette[] = {0x07FF, 0xFFE0, 0xF81F, 0x07E0, 0xFD20, 0x5DFF, 0xFB56, 0xAFE5};
+  for(int i = rf24.apCount - 1 ; i >= 0 ; i--)
+  {
+    const Rf24Ap &a = rf24.ap[i];
+    if(a.channel < 1 || a.channel > 14) continue;
+    bool sel = i == rf24.sel;
+    uint16_t c = sel ? TH.scale_pointer : palette[i % ITEM_COUNT(palette)];
+    float cf = rf24ChannelMHz(a.channel);
+    int top = ry(a.rssi);
+    int px = fx(cf - 10), py = base;
+    for(int k = 1 ; k <= 20 ; k++)
+    {
+      float f = cf - 10 + k;
+      float t = (f - cf) / 10.0f;               // -1..1
+      float shape = 1.0f - t * t * t * t;       // Flat top, steep sides
+      int y = base - (int)((base - top) * shape);
+      int x = fx(f);
+      spr.drawLine(px, py, x, y, c);
+      if(sel) spr.drawLine(px, py - 1, x, y - 1, c);
+      px = x; py = y;
+    }
+  }
+  // Names of the strongest networks at their peaks
+  spr.setTextDatum(BC_DATUM);
+  for(int i = 0 ; i < rf24.apCount && i < 3 ; i++)
+  {
+    const Rf24Ap &a = rf24.ap[i];
+    spr.setTextColor(i == rf24.sel ? TH.scale_pointer : TH.text, TH.bg);
+    spr.drawString(fitText(a.ssid, 70, buf, sizeof(buf)), fx(rf24ChannelMHz(a.channel)), max(RF24_PLOT_Y + 14, ry(a.rssi) - 1), FONT_SMALL);
+  }
+
+  if(rf24.apCount && rf24.sel < rf24.apCount)
+  {
+    const Rf24Ap &a = rf24.ap[rf24.sel];
+    char foot[80];
+    snprintf(foot, sizeof(foot), "%s  canal %u  %d dBm %s | clique: BLE", a.ssid, a.channel, a.rssi, a.open ? " ABERTA" : "");
+    drawFooter(foot);
+  }
+  else drawFooter("Girar: escolher rede | clique: BLE | segurar: sair");
+}
+
+static void drawRf24Ble()
+{
+  char buf[64];
+  int count = rf24.bleCount;
+  snprintf(buf, sizeof(buf), "2.4 GHz Bluetooth LE  %d", count);
+  drawHeader(buf, *rf24.bleError ? rf24.bleError : (rf24.bleBusy ? "procurando..." : ""));
+
+  listScroll(rf24.sel, rf24.top, count, 0);
+  portENTER_CRITICAL(&rf24Mux);
+  Rf24Ble rows[LIST_ROWS];
+  int shown = 0;
+  for(int r = 0 ; r < LIST_ROWS && rf24.top + r < count ; r++) rows[shown++] = rf24.ble[rf24.top + r];
+  portEXIT_CRITICAL(&rf24Mux);
+
+  for(int r = 0 ; r < shown ; r++)
+  {
+    const Rf24Ble &e = rows[r];
+    bool sel = rf24.top + r == rf24.sel;
+    int y = LIST_Y + r * ROW_H;
+    drawRowBg(r, sel);
+    uint16_t bg = sel ? TH.menu_hl_bg : TH.bg;
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text, bg);
+    spr.drawString(fitText(e.name[0] ? e.name : "(sem nome)", 130, buf, sizeof(buf)), 2, y, FONT_SMALL);
+    spr.setTextColor(sel ? TH.menu_hl_text : TH.text_muted, bg);
+    spr.drawString(e.addr, 136, y, FONT_SMALL);
+    // Signal bar
+    int len = constrain(e.rssi + 100, 0, 60);
+    spr.fillRect(262, y + 4, len * 30 / 60, 8, sel ? TH.menu_hl_text : TH.freq_text);
+    spr.setTextDatum(TR_DATUM);
+    snprintf(buf, sizeof(buf), "%d", e.rssi);
+    spr.drawString(buf, 318, y, FONT_SMALL);
+  }
+  if(!count)
+  {
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.text_muted, TH.bg);
+    spr.drawString(*rf24.bleError ? rf24.bleError : "Procurando dispositivos BLE...", 160, 80, FONT_SMALL);
+  }
+  drawFooter("Girar: rolar | clique: Wi-Fi | segurar: sair");
+}
+
+static void drawRf24()
+{
+  if(rf24.bleView) drawRf24Ble();
+  else drawRf24Wifi();
+}
+
+//
 // Public interface
 //
 
@@ -2347,7 +2966,8 @@ void onlineInit()
 bool onlineIsScreen(uint16_t cmd)
 {
   return cmd == CMD_DXCLUSTER || cmd == CMD_APRS || cmd == CMD_WEATHER ||
-         cmd == CMD_ONAIR || cmd == CMD_PROPAG || cmd == CMD_GAME || cmd == CMD_SATS;
+         cmd == CMD_ONAIR || cmd == CMD_PROPAG || cmd == CMD_GAME || cmd == CMD_SATS ||
+         cmd == CMD_SPECTRUM || cmd == CMD_RF24;
 }
 
 void onlineOpen(uint16_t cmd)
@@ -2357,6 +2977,8 @@ void onlineOpen(uint16_t cmd)
   if(cmd == CMD_APRS) aprsLink.lastUse = millis();
   if(cmd == CMD_ONAIR && onAir && onAirTmp) onAirBuild();
   if(cmd == CMD_SATS && satPasses) { satSel = satTop = 0; satComputed = 0; }
+  if(cmd == CMD_SPECTRUM) specOpen();
+  if(cmd == CMD_RF24) rf24Open();
   if(cmd == CMD_GAME)
   {
     gameLoadBest();
@@ -2406,6 +3028,17 @@ bool onlineTick()
     if(satAlerts()) redraw = true;
     if(open && nowMs - satLiveTick > 2000) { satLiveTick = nowMs; redraw = true; }
   }
+
+  // Leaving the analyzers restores the receiver and the radios
+  if(spec.active && currentCmd != CMD_SPECTRUM) specClose();
+  if(rf24.active && currentCmd != CMD_RF24) rf24Close();
+
+  if(currentCmd == CMD_SPECTRUM)
+  {
+    if(spec.active && specStep()) return true;
+    return redraw;
+  }
+  if(currentCmd == CMD_RF24) return rf24Tick() || redraw;
 
   // Game frames
   if(currentCmd == CMD_GAME)
@@ -2480,6 +3113,8 @@ void drawOnline(uint16_t cmd)
     case CMD_PROPAG:    drawPropagation(); break;
     case CMD_GAME:      drawGame(); break;
     case CMD_SATS:      drawSatellites(); break;
+    case CMD_SPECTRUM:  drawSpectrum(); break;
+    case CMD_RF24:      drawRf24(); break;
   }
   // Status messages (tuning, weather updates) on top
   if(statusLines[0][0])
@@ -2501,6 +3136,12 @@ void onlineRotate(uint16_t cmd, int16_t enc)
   else if(cmd == CMD_APRS) listScroll(aprsSel, aprsTop, aprsCount, enc);
   else if(cmd == CMD_ONAIR && onAirCount) listScroll(onAirSel, onAirTop, onAirCount + 1, enc);
   else if(cmd == CMD_SATS) listScroll(satSel, satTop, satPassCount, enc);
+  else if(cmd == CMD_SPECTRUM) specRotate(enc);
+  else if(cmd == CMD_RF24)
+  {
+    if(rf24.bleView) listScroll(rf24.sel, rf24.top, rf24.bleCount, enc);
+    else if(rf24.apCount) rf24.sel = constrain(rf24.sel + enc, 0, rf24.apCount - 1);
+  }
   else if(cmd == CMD_GAME && enc)
   {
     if(game.running) gameJump();
@@ -2536,6 +3177,14 @@ bool onlineClick(uint16_t cmd, bool shortPress)
     case CMD_GAME:
       if(game.running) gameJump();
       else gameReset();
+      break;
+    case CMD_SPECTRUM:
+      if(spec.active) spec.focus = (spec.focus + 1) % SPEC_FOCUS_COUNT;
+      break;
+    case CMD_RF24:
+      rf24.bleView = !rf24.bleView;
+      rf24.sel = rf24.top = 0;
+      if(rf24.bleView) rf24.bleLast = 0;
       break;
     case CMD_SATS:
       if(!satCount || (clockAvailable() && unixNow() - satTleTime > 6UL * 3600UL)) satDownload();
