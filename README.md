@@ -20,6 +20,8 @@ Todos ficam no **menu principal**, antes de *Settings*. Com exceção do jogo, p
 | **APRS** | Cliente APRS-IS somente leitura (`pass -1`, não precisa de passcode), com filtro por raio em volta da sua localização. Mostra indicativo, símbolo, distância, rumo e tempo desde o último pacote. Decodifica posições normais, comprimidas, Mic-E, objetos e itens. |
 | **Weather** | Condições atuais e previsão de 3 dias da [Open-Meteo](https://open-meteo.com/) (não precisa de chave de API). Atualiza a cada 10 min. |
 | **Satellites** | Próximas passagens dos satélites escolhidos (padrão: ISS e SO-50) sobre a sua localização, calculadas no rádio com o modelo SGP4 e elementos orbitais (TLE) da [CelesTrak](https://celestrak.org/), atualizados uma vez por dia. Mostra horário local, elevação máxima e duração. Durante a passagem, mostra azimute e elevação ao vivo. **Avisa** alguns minutos antes de cada passagem, em qualquer tela. O SI4732 não recebe VHF/UHF: o alerta serve para ouvir num rádio de 2 m/70 cm. |
+| **Spectrum** | Analisador de espectro visual da faixa do SI4732 (AM 150 kHz–30 MHz ou FM 64–108 MHz, dentro da banda atual). Varre continuamente e mostra o traço ao vivo, o pico máximo, um marcador com frequência e dBµV e uma cascata (waterfall) com o histórico das varreduras. Girar move o marcador, o centro ou a largura; o clique troca o que o encoder ajusta. O áudio fica mudo enquanto a tela está aberta. Não funciona em LSB/USB. |
+| **2.4 GHz** | Analisador da faixa de 2,4 GHz usando o rádio do próprio ESP32-S3. **Wi-Fi:** redes encontradas desenhadas como curvas de 20 MHz sobre os canais 1–13, com intensidade (dBm), canal mais livre entre 1, 6 e 11 e detalhes da rede selecionada. **Bluetooth LE:** lista de dispositivos com nome, endereço e sinal. O clique alterna entre as duas vistas. Mostra redes e dispositivos decodificados, e não o espectro de RF bruto (fornos de micro-ondas e outras interferências não aparecem). |
 | **Zumbido** | Joguinho **Zumbido DX**: a abelha nervosa corre sobre o dial e pula torres de antena (e, mais adiante, desvia de raios de QRM). Clique ou gire para pular. O recorde fica salvo no rádio. Funciona sem Wi-Fi, e o rádio continua tocando enquanto você joga. |
 
 ### Controles nas telas novas
@@ -89,7 +91,8 @@ As versões da plataforma e das bibliotecas estão em `ats-mini/sketch.yaml`. Ne
 
 - Toda a parte de rede roda no laço principal: a conexão com servidores e as atualizações de tempo e propagação travam a interface por alguns segundos (mostra "Atualizando...").
 - A medição do **On Air** deixa o áudio mudo enquanto varre (de 20 a 40 s para 60 emissoras). Apertar o botão interrompe.
-- O SI4732 não entrega IQ: não há waterfall de RF. O ranking do On Air é uma heurística mais a medição de SNR, não uma previsão do tipo VOACAP.
+- O SI4732 não entrega IQ: o **Spectrum** e a cascata são montados ponto a ponto, então cada varredura leva alguns segundos.
+- O analisador de **2.4 GHz** usa varredura de Wi-Fi e escuta de anúncios BLE, e não amostras de RF. O Bluetooth precisa estar em *Off* em Settings para a lista BLE funcionar. O ranking do On Air é uma heurística mais a medição de SNR, não uma previsão do tipo VOACAP.
 - Alguns DX Clusters aceitam apenas indicativos de radioamador.
 - O Wi-Fi ligado gera ruído em AM e OC.
 
@@ -130,6 +133,8 @@ Fork of ATS Mini v2.50 for the ESP32-S3 + SI4732 pocket receiver that adds Wi-Fi
 - **APRS**: read-only APRS-IS client with a range filter (uncompressed, compressed, Mic-E, objects, items).
 - **Weather**: Open-Meteo current conditions and 3-day forecast.
 - **Satellites**: upcoming passes (SGP4 with CelesTrak TLEs) over your location, live az/el during a pass and an alert before each pass on any screen.
+- **Spectrum**: visual spectrum analyzer for the SI4732 range (live trace, peak hold, marker, waterfall).
+- **2.4 GHz**: Wi-Fi channel view (networks as 20 MHz curves, best channel) and a Bluetooth LE device list, using the ESP32-S3 radio.
 - **Zumbido**: *Zumbido DX*, an original endless-runner mini game (the angry radio bee jumps antenna masts and dodges QRM). Works offline; the high score is saved.
 
 Configure callsign, location and servers on the new **Online** web page. Reload the EiBi schedule after installing (the local file now stores language and target area). Build and flashing work exactly like upstream; *Settings → Update FW* installs the official upstream release, which removes these features. MIT licensed, like the original project.

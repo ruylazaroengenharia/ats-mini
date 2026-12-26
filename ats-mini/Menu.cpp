@@ -127,8 +127,10 @@ static int findBand(uint32_t freq, uint8_t mode, int preferredBand, int8_t prefe
 #define MENU_APRS        16
 #define MENU_WEATHER     17
 #define MENU_SATS        18
-#define MENU_GAME        19
-#define MENU_SETTINGS    20
+#define MENU_SPECTRUM    19
+#define MENU_RF24        20
+#define MENU_GAME        21
+#define MENU_SETTINGS    22
 
 int8_t menuIdx = MENU_VOLUME;
 
@@ -153,6 +155,8 @@ static const char *menu[] =
   "APRS",
   "Weather",
   "Satellites",
+  "Spectrum",
+  "2.4 GHz",
   "Zumbido",
   "Settings",
 };
@@ -1415,6 +1419,8 @@ static void clickMenu(int cmd, bool shortPress)
     case MENU_APRS:     onlineOpen(CMD_APRS);       break;
     case MENU_WEATHER:  onlineOpen(CMD_WEATHER);    break;
     case MENU_SATS:     onlineOpen(CMD_SATS);       break;
+    case MENU_SPECTRUM: onlineOpen(CMD_SPECTRUM);   break;
+    case MENU_RF24:     onlineOpen(CMD_RF24);       break;
     case MENU_GAME:     onlineOpen(CMD_GAME);       break;
     case MENU_SQUELCH:  currentCmd = CMD_SQUELCH;   break;
     case MENU_VOLUME:   clickVolumeMenu(shortPress);break;
@@ -1556,6 +1562,8 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_ONAIR:
     case CMD_PROPAG:
     case CMD_SATS:
+    case CMD_SPECTRUM:
+    case CMD_RF24:
     case CMD_GAME:       onlineRotate(cmd, scrollDirection * enc);break;
     default:             return(false);
   }
@@ -1596,6 +1604,8 @@ bool clickHandler(uint16_t cmd, bool shortPress)
     case CMD_ONAIR:
     case CMD_PROPAG:
     case CMD_SATS:
+    case CMD_SPECTRUM:
+    case CMD_RF24:
     case CMD_GAME:     return(onlineClick(cmd, shortPress));
     default:           return(false);
   }

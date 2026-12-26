@@ -33,6 +33,8 @@
 #define CMD_PROPAG     0x4100 // Full screen: HF propagation
 #define CMD_GAME       0x4200 // Full screen: Zumbido DX game
 #define CMD_SATS       0x4300 // Full screen: satellite passes
+#define CMD_SPECTRUM   0x4400 // Full screen: SI4732 spectrum analyzer
+#define CMD_RF24       0x4500 // Full screen: 2.4 GHz Wi-Fi/BLE analyzer
 #define CMD_SETTINGS   0x2000 //-SETTINGS MODE starts here
 #define CMD_BRT        0x2100 // |
 #define CMD_CAL        0x2200 // |
